@@ -35,12 +35,15 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -75,11 +78,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -142,6 +148,10 @@ fun ShelfScreen(
     val covers by viewModel.covers.collectAsStateWithLifecycle()
     val coverQuality by viewModel.coverQuality.collectAsStateWithLifecycle()
     val continueBook by viewModel.continueBook.collectAsStateWithLifecycle()
+    val pinOrder by viewModel.pinOrder.collectAsStateWithLifecycle()
+    val displayMode by viewModel.displayMode.collectAsStateWithLifecycle()
+    val pagedPage by viewModel.pagedPage.collectAsStateWithLifecycle()
+    val browseResetVersion by viewModel.browseResetVersion.collectAsStateWithLifecycle()
 
     // 导入期间不让屏幕自动熄灭：锁屏是导入被系统挂起最常见的原因之一。
     // 真正切到后台时靠 ImportForegroundService 保命，两者配合。
@@ -181,7 +191,9 @@ fun ShelfScreen(
     var showSortMenu by remember { mutableStateOf(false) }
     var showLayoutMenu by remember { mutableStateOf(false) }
     // 书架布局：切换后立刻生效并记住，下次打开 App 还是这个视图
-    var layout by remember { mutableStateOf(ShelfLayoutPrefs.load(context)) }
+    var layout by remember {
+        mutableStateOf(runCatching { ShelfLayoutPrefs.load(context) }.getOrDefault(ShelfLayout.GRID))
+    }
     var showThemeMenu by remember { mutableStateOf(false) }
     var showImportSortSettings by remember { mutableStateOf(false) }
     var showBackupMenu by remember { mutableStateOf(false) }
@@ -189,6 +201,11 @@ fun ShelfScreen(
     var pageOrderBookId by remember { mutableStateOf<Long?>(null) }
     var pendingZip by remember { mutableStateOf<File?>(null) }
     val safeMode = app.safeMode
+    // 切页模式：总页数由 PagedShelf 回传；跳页请求带 nonce，连续点同一页也能重新触发。
+    var pagerTotalPages by remember { mutableStateOf(0) }
+    var pagerJump by remember { mutableStateOf<PagerJump?>(null) }
+    var pagerJumpNonce by remember { mutableStateOf(0) }
+    var showJumpDialog by rememberSaveable { mutableStateOf(false) }
 
     // 展开搜索时自动聚焦输入框；收起时清空关键词（书架立刻恢复完整）
     LaunchedEffect(searchActive) {
@@ -205,6 +222,14 @@ fun ShelfScreen(
     LaunchedEffect(Unit) {
         delay(1200)
         app.markShelfHealthy()
+    }
+
+    // 数据被清空/过滤为空，或切回下滑列表时收起跳页弹窗与过期请求，避免对 0 页操作。
+    LaunchedEffect(books.isEmpty(), displayMode) {
+        if (books.isEmpty() || displayMode != ShelfDisplayMode.PAGED) {
+            showJumpDialog = false
+            pagerJump = null
+        }
     }
 
     // 导出：先选格式，再让用户选目标目录（SAF 每次都要选，避免授权失效和写到看不见的地方）
@@ -365,6 +390,19 @@ fun ShelfScreen(
     var settingsOpen by rememberSaveable { mutableStateOf(false) }
     var searchPageOpen by rememberSaveable { mutableStateOf(false) }
 
+    // 从设置页返回时刷新布局：原先只在首次组合读取，“书架视图”改了要重启才生效。
+    LaunchedEffect(settingsOpen) {
+        if (!settingsOpen) {
+            val loadedLayout = runCatching { ShelfLayoutPrefs.load(context) }
+                .getOrDefault(ShelfLayout.GRID)
+            if (loadedLayout != layout) {
+                layout = loadedLayout
+                // 网格/列表/瀑布流的行高、容量完全不同，旧像素位置不能搬过去：按“切换布局回到顶部”处理。
+                viewModel.resetBrowsePosition()
+            }
+        }
+    }
+
     val backupState by viewModel.backupState.collectAsStateWithLifecycle()
     val backupCreate = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
@@ -414,6 +452,28 @@ fun ShelfScreen(
         SettingsScreen(
             themeMode = themeMode,
             onThemeChange = onThemeChange,
+            pinOrder = pinOrder,
+            onPinOrderChange = { enabled ->
+                viewModel.setPinOrder(enabled)
+                Toast.makeText(
+                    context,
+                    if (enabled) "已开启固定排序：当前顺序已锁定，阅读后不置顶"
+                    else "已关闭固定排序：最近阅读的漫画会置顶",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            displayMode = displayMode,
+            onDisplayModeChange = { mode ->
+                viewModel.setDisplayMode(mode)
+                pagerTotalPages = 0
+                pagerJump = null
+                Toast.makeText(
+                    context,
+                    if (mode == ShelfDisplayMode.PAGED) "已切换到切页/翻页模式：从第一页开始"
+                    else "已切换到下滑列表模式：回到顶部",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
             onBack = { settingsOpen = false },
             onBackupNow = {
                 backupScope.launch {
@@ -622,6 +682,19 @@ fun ShelfScreen(
                 icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
                 text = { Text("导入漫画") }
             )
+        },
+        bottomBar = {
+            if (displayMode == ShelfDisplayMode.PAGED && books.isNotEmpty() && pagerTotalPages > 0) {
+                ShelfPagerBar(
+                    currentPage = pagedPage.coerceIn(0, (pagerTotalPages - 1).coerceAtLeast(0)),
+                    totalPages = pagerTotalPages,
+                    onSelectPage = { index ->
+                        pagerJumpNonce += 1
+                        pagerJump = PagerJump(index, pagerJumpNonce)
+                    },
+                    onCustomJump = { showJumpDialog = true }
+                )
+            }
         }
     ) { innerPadding ->
         Box(
@@ -658,101 +731,211 @@ fun ShelfScreen(
                         onPickImages = launchImages
                     )
                 }
+            } else if (displayMode == ShelfDisplayMode.PAGED) {
+                PagedShelf(
+                    books = books,
+                    covers = covers,
+                    layout = layout,
+                    showCover = !safeMode,
+                    selection = selection,
+                    initialPage = pagedPage,
+                    jumpRequest = pagerJump,
+                    onPageChanged = { viewModel.setPagedPage(it) },
+                    onTotalPagesChanged = { pagerTotalPages = it },
+                    onBookClick = { id ->
+                        if (selectMode) viewModel.toggleSelect(id) else onOpenBook(id)
+                    },
+                    onBookLongClick = { id ->
+                        if (selectMode) viewModel.toggleSelect(id) else optionsBookId = id
+                    }
+                )
             } else {
-                when (layout) {
-                    ShelfLayout.GRID -> LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp)
-                    ) {
-                        continueBook?.let { recent ->
-                            item(span = { GridItemSpan(maxLineSpan) }, key = "continue-reading") {
-                                ContinueReadingCard(
-                                    book = recent,
-                                    coverPath = covers[recent.id].orEmpty(),
-                                    onClick = { onOpenBook(recent.id) }
-                                )
+                // 滚动区 state 的“条件变更版本号”：从阅读页返回不变（重建后用锚点恢复）；
+                // 搜索/排序/切换展示模式/切换布局时才递增（key 重建 state → 直接回到顶部）。
+                key(browseResetVersion) {
+                    when (layout) {
+                        ShelfLayout.GRID -> {
+                            val scrollTarget = viewModel.scrollAnchor.value
+                                ?.resolveScrollTarget(layout, books, continueBook != null)
+                            val gridState = rememberLazyGridState(
+                                initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
+                                initialFirstVisibleItemScrollOffset = scrollTarget?.offset ?: 0
+                            )
+                            val loadedCount = rememberUpdatedState(books.size)
+                            val saveAnchor = rememberUpdatedState(newValue = { anchor: ShelfScrollAnchor? ->
+                                viewModel.updateScrollAnchor(anchor)
+                            })
+                            LaunchedEffect(gridState, layout) {
+                                snapshotFlow {
+                                    val firstIndex = gridState.firstVisibleItemIndex
+                                    Triple(
+                                        firstIndex,
+                                        gridState.firstVisibleItemScrollOffset,
+                                        gridState.layoutInfo.visibleItemsInfo
+                                            .firstOrNull { it.index == firstIndex }?.key
+                                    )
+                                }.collect { (index, offset, topKey) ->
+                                    // 首帧还没完成测量时 topKey 为空，跳过；等 layoutInfo 有稳定 key 再保存。
+                                    if (topKey != null) {
+                                        val anchor = scrollAnchorFrom(layout, index, offset, topKey, loadedCount.value)
+                                        if (anchor != null) saveAnchor.value(anchor)
+                                    }
+                                }
+                            }
+                            LazyVerticalGrid(
+                                columns = GridCells.Fixed(2),
+                                state = gridState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(18.dp)
+                            ) {
+                                continueBook?.let { recent ->
+                                    item(span = { GridItemSpan(maxLineSpan) }, key = CONTINUE_READING_ITEM_KEY) {
+                                        ContinueReadingCard(
+                                            book = recent,
+                                            coverPath = covers[recent.id].orEmpty(),
+                                            onClick = { onOpenBook(recent.id) }
+                                        )
+                                    }
+                                }
+                                items(books, key = { it.id }) { book ->
+                                    BookCard(
+                                        book = book,
+                                        coverPath = covers[book.id].orEmpty(),
+                                        showCover = !safeMode,
+                                        selected = selection.contains(book.id),
+                                        onClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
+                                        },
+                                        onLongClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
+                                        }
+                                    )
+                                }
                             }
                         }
-                        items(books, key = { it.id }) { book ->
-                            BookCard(
-                                book = book,
-                                coverPath = covers[book.id].orEmpty(),
-                                showCover = !safeMode,
-                                selected = selection.contains(book.id),
-                                onClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
-                                },
-                                onLongClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
-                                }
-                            )
-                        }
-                    }
 
-                    ShelfLayout.LIST -> LazyColumn(
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        continueBook?.let { recent ->
-                            item(key = "continue-reading") {
-                                ContinueReadingCard(
-                                    book = recent,
-                                    coverPath = covers[recent.id].orEmpty(),
-                                    onClick = { onOpenBook(recent.id) }
-                                )
+                        ShelfLayout.LIST -> {
+                            val scrollTarget = viewModel.scrollAnchor.value
+                                ?.resolveScrollTarget(layout, books, continueBook != null)
+                            val listState = rememberLazyListState(
+                                initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
+                                initialFirstVisibleItemScrollOffset = scrollTarget?.offset ?: 0
+                            )
+                            val loadedCount = rememberUpdatedState(books.size)
+                            val saveAnchor = rememberUpdatedState(newValue = { anchor: ShelfScrollAnchor? ->
+                                viewModel.updateScrollAnchor(anchor)
+                            })
+                            LaunchedEffect(listState, layout) {
+                                snapshotFlow {
+                                    val firstIndex = listState.firstVisibleItemIndex
+                                    Triple(
+                                        firstIndex,
+                                        listState.firstVisibleItemScrollOffset,
+                                        listState.layoutInfo.visibleItemsInfo
+                                            .firstOrNull { it.index == firstIndex }?.key
+                                    )
+                                }.collect { (index, offset, topKey) ->
+                                    if (topKey != null) {
+                                        val anchor = scrollAnchorFrom(layout, index, offset, topKey, loadedCount.value)
+                                        if (anchor != null) saveAnchor.value(anchor)
+                                    }
+                                }
+                            }
+                            LazyColumn(
+                                state = listState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                continueBook?.let { recent ->
+                                    item(key = CONTINUE_READING_ITEM_KEY) {
+                                        ContinueReadingCard(
+                                            book = recent,
+                                            coverPath = covers[recent.id].orEmpty(),
+                                            onClick = { onOpenBook(recent.id) }
+                                        )
+                                    }
+                                }
+                                items(books, key = { it.id }) { book ->
+                                    BookRow(
+                                        book = book,
+                                        coverPath = covers[book.id].orEmpty(),
+                                        showCover = !safeMode,
+                                        selected = selection.contains(book.id),
+                                        onClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
+                                        },
+                                        onLongClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
+                                        }
+                                    )
+                                }
                             }
                         }
-                        items(books, key = { it.id }) { book ->
-                            BookRow(
-                                book = book,
-                                coverPath = covers[book.id].orEmpty(),
-                                showCover = !safeMode,
-                                selected = selection.contains(book.id),
-                                onClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
-                                },
-                                onLongClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
-                                }
-                            )
-                        }
-                    }
 
-                    ShelfLayout.STAGGERED -> LazyVerticalStaggeredGrid(
-                        columns = StaggeredGridCells.Fixed(2),
-                        modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalItemSpacing = 18.dp
-                    ) {
-                        continueBook?.let { recent ->
-                            item(span = StaggeredGridItemSpan.FullLine, key = "continue-reading") {
-                                ContinueReadingCard(
-                                    book = recent,
-                                    coverPath = covers[recent.id].orEmpty(),
-                                    onClick = { onOpenBook(recent.id) }
-                                )
-                            }
-                        }
-                        items(books, key = { it.id }) { book ->
-                            BookCard(
-                                book = book,
-                                coverPath = covers[book.id].orEmpty(),
-                                showCover = !safeMode,
-                                // 0.60 ~ 0.78 之间按书轮换，相邻两列自然错开
-                                coverRatio = 0.60f + (book.id % 4).toFloat() * 0.06f,
-                                selected = selection.contains(book.id),
-                                onClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
-                                },
-                                onLongClick = {
-                                    if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
-                                }
+                        ShelfLayout.STAGGERED -> {
+                            val scrollTarget = viewModel.scrollAnchor.value
+                                ?.resolveScrollTarget(layout, books, continueBook != null)
+                            val staggeredState = rememberLazyStaggeredGridState(
+                                initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
+                                initialFirstVisibleItemScrollOffset = scrollTarget?.offset ?: 0
                             )
+                            val loadedCount = rememberUpdatedState(books.size)
+                            val saveAnchor = rememberUpdatedState(newValue = { anchor: ShelfScrollAnchor? ->
+                                viewModel.updateScrollAnchor(anchor)
+                            })
+                            LaunchedEffect(staggeredState, layout) {
+                                snapshotFlow {
+                                    val firstIndex = staggeredState.firstVisibleItemIndex
+                                    Triple(
+                                        firstIndex,
+                                        staggeredState.firstVisibleItemScrollOffset,
+                                        staggeredState.layoutInfo.visibleItemsInfo
+                                            .firstOrNull { it.index == firstIndex }?.key
+                                    )
+                                }.collect { (index, offset, topKey) ->
+                                    if (topKey != null) {
+                                        val anchor = scrollAnchorFrom(layout, index, offset, topKey, loadedCount.value)
+                                        if (anchor != null) saveAnchor.value(anchor)
+                                    }
+                                }
+                            }
+                            LazyVerticalStaggeredGrid(
+                                columns = StaggeredGridCells.Fixed(2),
+                                state = staggeredState,
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 104.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalItemSpacing = 18.dp
+                            ) {
+                                continueBook?.let { recent ->
+                                    item(span = StaggeredGridItemSpan.FullLine, key = CONTINUE_READING_ITEM_KEY) {
+                                        ContinueReadingCard(
+                                            book = recent,
+                                            coverPath = covers[recent.id].orEmpty(),
+                                            onClick = { onOpenBook(recent.id) }
+                                        )
+                                    }
+                                }
+                                items(books, key = { it.id }) { book ->
+                                    BookCard(
+                                        book = book,
+                                        coverPath = covers[book.id].orEmpty(),
+                                        showCover = !safeMode,
+                                        // 0.60 ~ 0.78 之间按书轮换，相邻两列自然错开
+                                        coverRatio = 0.60f + (book.id % 4).toFloat() * 0.06f,
+                                        selected = selection.contains(book.id),
+                                        onClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else onOpenBook(book.id)
+                                        },
+                                        onLongClick = {
+                                            if (selectMode) viewModel.toggleSelect(book.id) else optionsBookId = book.id
+                                        }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -809,6 +992,18 @@ fun ShelfScreen(
                 }
             }
         }
+    }
+
+    if (showJumpDialog && displayMode == ShelfDisplayMode.PAGED && books.isNotEmpty() && pagerTotalPages > 0) {
+        CustomJumpDialog(
+            totalPages = pagerTotalPages,
+            onDismiss = { showJumpDialog = false },
+            onJump = { pageIndex ->
+                pagerJumpNonce += 1
+                pagerJump = PagerJump(pageIndex, pagerJumpNonce)
+                showJumpDialog = false
+            }
+        )
     }
 
     if (showImportDialog) {
@@ -1437,7 +1632,7 @@ private fun ContinueReadingCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BookCard(
+internal fun BookCard(
     book: Book,
     coverPath: String,
     showCover: Boolean,
@@ -1590,7 +1785,7 @@ private fun formatBookDate(at: Long): String =
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun BookRow(
+internal fun BookRow(
     book: Book,
     coverPath: String,
     showCover: Boolean,

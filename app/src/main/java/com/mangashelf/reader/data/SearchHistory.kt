@@ -18,9 +18,11 @@ object SearchHistory {
     private const val KEY = "history"
 
     fun load(context: Context): List<String> {
-        val raw = context.applicationContext
-            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY, null) ?: return emptyList()
+        val raw = runCatching {
+            context.applicationContext
+                .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .getString(KEY, null)
+        }.getOrNull() ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             (0 until arr.length()).map { arr.getString(it) }

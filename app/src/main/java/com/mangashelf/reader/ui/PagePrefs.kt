@@ -40,18 +40,19 @@ object PagePrefs {
     private const val KEY_VOLUME_KEYS = "volume_keys"
     private const val KEY_LONG_PRESS_TURN = "long_press_turn"
 
-    fun sensitivity(context: Context): PageSensitivity {
+    fun sensitivity(context: Context): PageSensitivity = runCatching {
         val raw = prefs(context).getString(KEY_SENSITIVITY, null)
-        return PageSensitivity.fromName(raw)
-    }
+        PageSensitivity.fromName(raw)
+    }.getOrDefault(PageSensitivity.MEDIUM)
 
     fun setSensitivity(context: Context, value: PageSensitivity) {
         prefs(context).edit().putString(KEY_SENSITIVITY, value.name).apply()
     }
 
     /** 音量键翻页，默认开：单手拿着看的时候比找屏幕边缘方便 */
-    fun volumeKeys(context: Context): Boolean =
+    fun volumeKeys(context: Context): Boolean = runCatching {
         prefs(context).getBoolean(KEY_VOLUME_KEYS, true)
+    }.getOrDefault(true)
 
     fun setVolumeKeys(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_VOLUME_KEYS, enabled).apply()
@@ -61,8 +62,9 @@ object PagePrefs {
      * 长按边缘连续翻页。默认关——长按在阅读器里本来是"保存本页"，
      * 两个功能抢同一个手势，只能让用户二选一。
      */
-    fun longPressTurn(context: Context): Boolean =
+    fun longPressTurn(context: Context): Boolean = runCatching {
         prefs(context).getBoolean(KEY_LONG_PRESS_TURN, false)
+    }.getOrDefault(false)
 
     fun setLongPressTurn(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_LONG_PRESS_TURN, enabled).apply()

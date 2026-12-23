@@ -26,8 +26,9 @@ object ShelfLayoutPrefs {
     private const val FILE = "shelf_view"
     private const val KEY = "layout"
 
-    fun load(context: Context): ShelfLayout =
+    fun load(context: Context): ShelfLayout = runCatching {
         ShelfLayout.fromName(prefs(context).getString(KEY, null))
+    }.getOrDefault(ShelfLayout.GRID)
 
     fun save(context: Context, layout: ShelfLayout) {
         prefs(context).edit().putString(KEY, layout.name).apply()

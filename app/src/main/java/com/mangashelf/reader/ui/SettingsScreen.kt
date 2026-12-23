@@ -67,6 +67,10 @@ import kotlinx.coroutines.launch
 fun SettingsScreen(
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit,
+    pinOrder: Boolean,
+    onPinOrderChange: (Boolean) -> Unit,
+    displayMode: ShelfDisplayMode,
+    onDisplayModeChange: (ShelfDisplayMode) -> Unit,
     onBack: () -> Unit,
     onBackupNow: () -> Unit,
     onRestoreLocal: () -> Unit,
@@ -210,6 +214,30 @@ fun SettingsScreen(
                 SettingsRow("书架视图", layout.label) { dialog = SettingsDialog.LAYOUT }
             }
             item {
+                SettingsRow("书架展示模式", displayMode.label) {
+                    dialog = SettingsDialog.DISPLAY_MODE
+                }
+            }
+            item {
+                // 开关的修改立即写入 ViewModel 与 SharedPreferences，没有「保存」按钮，也没有延迟生效。
+                SwitchRow(
+                    title = "固定漫画排序",
+                    subtitle = if (pinOrder) "已开启 · 立即生效：阅读后不移动位置，固定当前顺序"
+                    else "已关闭 · 立即生效：最近阅读的漫画会置顶",
+                    checked = pinOrder,
+                    onChange = onPinOrderChange
+                )
+            }
+            item {
+                Text(
+                    text = "开启：立即锁定当前书架顺序，进入详情/阅读再返回，被读的书不置顶；" +
+                        "关闭：立即恢复「最近阅读」置顶。两种选择都会保存到下次启动。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 2.dp, bottom = 6.dp)
+                )
+            }
+            item {
                 SettingsRow("封面质量", coverQuality.label) { dialog = SettingsDialog.COVER }
             }
 
@@ -342,7 +370,7 @@ fun SettingsScreen(
                 }
             }
             item {
-                SettingsRow("恢复默认设置", "主题、视图、护眼、手势、排序全部复位") {
+                SettingsRow("恢复默认设置", "主题、视图、展示模式、护眼、手势、排序全部复位") {
                     confirmReset = true
                 }
             }
@@ -381,6 +409,16 @@ fun SettingsScreen(
         ) {
             coverQuality = it
             CoverPrefs.save(context, it)
+            dialog = SettingsDialog.NONE
+        }
+
+        SettingsDialog.DISPLAY_MODE -> ChoiceDialog(
+            title = "书架展示模式",
+            options = ShelfDisplayMode.entries.map { it to it.label },
+            current = displayMode,
+            descriptions = ShelfDisplayMode.entries.associateWith { it.description }
+        ) {
+            onDisplayModeChange(it)
             dialog = SettingsDialog.NONE
         }
 
@@ -451,11 +489,13 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("恢复默认设置") },
-            text = { Text("主题、书架视图、封面质量、手势、导入排序、护眼、搜索历史都会复位。图书与阅读进度不受影响。") },
+            text = { Text("主题、书架视图、展示模式、封面质量、固定排序、手势、导入排序、护眼、搜索历史都会复位。图书与阅读进度不受影响。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmReset = false
                     onThemeChange(ThemeMode.SYSTEM)
+                    onPinOrderChange(true)
+                    onDisplayModeChange(ShelfDisplayMode.LIST)
                     ShelfLayoutPrefs.save(context, ShelfLayout.GRID)
                     CoverPrefs.save(context, CoverQuality.THUMB)
                     PagePrefs.setSensitivity(context, PageSensitivity.MEDIUM)
@@ -500,7 +540,7 @@ fun SettingsScreen(
 
 /** 设置页内部用到的对话框枚举 */
 private enum class SettingsDialog {
-    NONE, THEME, LAYOUT, COVER, SPLASH, SENSITIVITY, IMPORT_FOLDER, IMPORT_IMAGE, EYE_HOME, EYE_READER
+    NONE, THEME, LAYOUT, COVER, DISPLAY_MODE, SPLASH, SENSITIVITY, IMPORT_FOLDER, IMPORT_IMAGE, EYE_HOME, EYE_READER
 }
 
 /** 因为 AutoBackup 的 list() 在 data 包，这里包一层只是为了「最近一次备份」的展示。 */
@@ -581,6 +621,7 @@ private fun <T> ChoiceDialog(
     title: String,
     options: List<Pair<T, String>>,
     current: T,
+    descriptions: Map<T, String> = emptyMap(),
     onPick: (T) -> Unit,
 ) {
     AlertDialog(
@@ -597,7 +638,16 @@ private fun <T> ChoiceDialog(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         RadioButton(selected = value == current, onClick = { onPick(value) })
-                        Text(label, style = MaterialTheme.typography.bodyLarge)
+                        Column(Modifier.weight(1f)) {
+                            Text(label, style = MaterialTheme.typography.bodyLarge)
+                            descriptions[value]?.let { description ->
+                                Text(
+                                    text = description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     }
                 }
             }

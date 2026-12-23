@@ -25,8 +25,9 @@ object CoverPrefs {
     private const val FILE = "shelf_cover"
     private const val KEY = "quality"
 
-    fun load(context: Context): CoverQuality =
+    fun load(context: Context): CoverQuality = runCatching {
         CoverQuality.fromName(prefs(context).getString(KEY, null))
+    }.getOrDefault(CoverQuality.THUMB)
 
     fun save(context: Context, quality: CoverQuality) {
         prefs(context).edit().putString(KEY, quality.name).apply()

@@ -12,11 +12,11 @@ enum class ThemeMode(val label: String) {
         private const val PREFS = "reader_prefs"
         private const val KEY = "theme_mode"
 
-        fun load(context: Context): ThemeMode {
+        fun load(context: Context): ThemeMode = runCatching {
             val raw = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString(KEY, null)
-            return entries.firstOrNull { it.name == raw } ?: SYSTEM
-        }
+            entries.firstOrNull { it.name == raw } ?: SYSTEM
+        }.getOrDefault(SYSTEM)
 
         fun save(context: Context, mode: ThemeMode) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)

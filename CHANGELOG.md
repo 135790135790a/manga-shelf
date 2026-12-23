@@ -1,3 +1,38 @@
+## v1.6.7 — 2026-12-22
+
+> 仅改书架排序、书架展示模式、书架浏览位置、相关设置读取的异常兜底与版本号。未新增依赖，未改数据库版本、阅读器、导入导出、备份、壁纸等模块。versionCode 29。
+
+### 新增
+
+- 设置 → 外观与显示 → **「固定漫画排序」**（默认开启，独立 prefs 持久化）。开启时锁定当前书架顺序：进入详情/阅读再返回只更新阅读进度等附属信息，不置顶、不重排；关闭后立即恢复「最近阅读」置顶。设置页常驻两种模式的说明，切换时 Toast 提示并立即生效。
+- 排序基类补全稳定性：升降序合并进比较器（不再用 `reversed()` 翻转并列项），主键相同时恒以唯一 `id` 兜底。固定模式按有序 ID 快照排序；新书按基础排序放最前，删除/重复 ID 自动清理，搜索过滤不污染快照；切换排序或方向时立即重排并重捕快照。
+- 设置 → 外观与显示 → **「书架展示模式」**：「下滑列表模式」（默认，原行为）/「切页/翻页模式」。独立 prefs 持久化，选项带说明文字。
+- 切页/翻页模式：按可用宽高、当前布局（列表 / 两列网格 / 两列瀑布流）与字体缩放自动计算单页容量，一页一屏，支持左右滑、上一页/下一页、点击底部页码数字直接跳页（当前页 primary 圆形高亮、当前数字自动滚入可见）；「自定义跳页」对话框对空串、非数字、0、负数、超过总页数、整数溢出逐一校验并给出友好提示。
+- 页码随增删书、搜索过滤、屏幕尺寸/布局变化动态计算与夹取；数据为空时不创建 Pager、不显示页码条，沿用原空态。切换展示模式明确选择「回到第一页/列表顶部」，代码注释说明理由；阅读返回不切模式，保留原页码并恢复整页（页内不可滚动、位置固定页首）。
+
+### 修复
+
+- `ShelfOrder.fromStorage()` 遇到非法排序名或损坏布尔值时整条回退默认；修好设置页修改「书架视图」返回后不刷新、分页容量不跟随的问题。
+- 主题、书架排序、封面质量、书架视图、阅读页手势、搜索历史等设置读取包 `runCatching`，类型不符或损坏时回退默认值，避免启动/进入设置/阅读页时崩（**疑似**崩溃路径，已静态定位并补兜底，未在真机注入脏配置复现）。
+- 新建分页逻辑处理空数据除零、总页数越界、快速连点/并发动画（带 `nonce` 的跳页请求、单一 `currentPage` 同步、边界按钮禁用与二次夹取）。
+- 新增 17 个纯 JVM 单测（`ui/ShelfSortTest.kt` 8 个、`ui/ShelfPagingTest.kt` 9 个）。阅读器预取大图未指定 `size` 的疑似 OOM 风险只记录验证方法，本次未改。
+
+### 构建
+
+- 初轮：`compileDebugKotlin` BUILD SUCCESSFUL；`assembleRelease` BUILD SUCCESSFUL（16m 24s）；单测 `OK (17 tests)`。浏览位置增补后重编：`compileDebugKotlin` BUILD SUCCESSFUL（5m 29s）、`compileDebugUnitTestKotlin` BUILD SUCCESSFUL、`assembleRelease` BUILD SUCCESSFUL（8m 14s，48 tasks：12 executed，36 up-to-date）；JUnitCore `OK (26 tests)`。标准 `testDebugUnitTest` 在本机因离线缓存缺少 junit/hamcrest jar、Gradle 测试 worker 中文路径编码问题未直接跑通（未改项目依赖规避）。
+- `verify-release.ps1`（重编后包）：包名、版本 `1.6.7` / versionCode `29`、minSdk 24 / targetSdk 34、大小、签名证书校验均通过；唯一失败是权限白名单的 `SET_WALLPAPER`（`AndroidManifest.xml:23` 既有声明，v1.6.5、v1.6.6 的 APK 也用同样权限），属旧脚本白名单过时、非本次引入，未改脚本。
+- APK `漫画书架-v1.6.7.apk`（按确认覆盖旧包）：`10,042,654` 字节（约 9.58 MB），SHA-256 `B205D1F4E2CBEC77AE62D2499D19650B5B622C603AF3FAF5B9D3BAF85EEFDCC9`；`verify-release.ps1` 显示的哈希与之相同。
+- 真机未验证（`adb devices` 为空）；逐条定位、改动说明与 P0/P1 自测清单见 `测试报告-v1.6.7.md`（增补见第 6 节）。
+
+### 增补 — 漫画列表浏览位置保留（2026-12-22）
+
+- 根因：书架三种连续布局（网格 / 列表 / 瀑布流）的 `Lazy*` 组件都没有显式传 `state`，用的是各自内部默认 remember 的 LazyState；打开一本漫画时 `MainActivity` 把 `ShelfScreen` 换成 `ReaderScreen`，整棵 ShelfScreen 组合被移除、LazyState 丢失，返回时从 index 0 / offset 0 重建 → 回顶。`ShelfViewModel` 仍持有 books，但没有滚动锚点。
+- 新增 `ui/ShelfBrowsePosition.kt`：`ShelfScrollAnchor(layout, index, offset, topBookId, onContinueCard, loadedCount)`；按书 id / 继续阅读卡稳定 key 重新解析目标 index，布局不匹配/空数据返回 null，删书或搜索后回退原 index 并 `coerceIn`，负 offset 夹 0；带版本号的字符串序列化与严格解析（坏值→null，从顶部开始）。
+- `ShelfScreen.kt`：三种布局显式传入 `rememberLazyGridState` / `rememberLazyListState` / `rememberLazyStaggeredGridState`（initial index/offset 从 ViewModel 锚点取）；用 `key(browseResetVersion)` 包住 `when(layout)`，只有重置条件变化才重建到顶部；从 Reader 返回时读取已保存锚点初值，不经过“先回顶再滚动”。`snapshotFlow` 监听首可见 index / offset / key（含 `layoutInfo`，第一次未测量为空时不写），经 `rememberUpdatedState` 回调更新锚点，不在顶层 collect 锚点。继续阅读卡 key 统一用常量。
+- `ShelfViewModel.kt`：构造器增加 `SavedStateHandle`；新增 `scrollAnchor`、`browseResetVersion`、`updateScrollAnchor()`、`resetBrowsePosition()`；`setQuery` 仅在新旧 `trim()` 关键词不同时赋值并重置（避免首次/返回时 `setQuery("")` 误清）；`setSort`、`setDisplayMode`、设置中改变书架布局时重置位置；`setPinOrder` 不强制重置（按书 id 可在重排后重新定位）；`pagedPage` 一并写入 `SavedStateHandle` 做进程回收后的尽力恢复。位置以 Activity 级 ViewModel 内存为主，不为每一像素写磁盘；强行停止/正常冷启动回顶是明确取舍。
+- 未改 SearchScreen（搜索条件变化允许回顶）；书架没有下拉刷新/分类入口（已 grep 确认），本次未新增。`loadedCount` 记录采样时 `books.size`（本地 Room 全量列表、非网络分页，无额外请求/已加载页截断）；封面 Box 固定比例/尺寸、文字 maxLines=2、已有稳定 item key，图片异步加载不改行高，已核查为既有防护。
+- 新增 `ui/ShelfBrowsePositionTest.kt` 9 个纯 JVM 单测；累计 26 个通过 `JUnitCore` 实际执行 `OK (26 tests)`（旧 17 + 新 9）。根因、改动点、兼容性取舍与逐条 P0/P1 自测步骤见 `测试报告-v1.6.7.md` 第 6 节。
+
 ## v1.6.5 — 2026-11-09
 
 > 只动图片导入工作栏的壁纸链路（预览 / 编辑页、WallpaperService、静态壁纸设置、动图解码与渲染）；漫画书架、阅读器、漫画导入导出、页面管理零改动（`git diff v1.6.4` 已验证为空）。versionCode 28。

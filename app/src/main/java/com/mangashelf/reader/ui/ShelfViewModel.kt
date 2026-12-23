@@ -5,6 +5,7 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.documentfile.provider.DocumentFile
 import com.mangashelf.reader.MangaShelfApp
@@ -50,6 +51,8 @@ import java.util.Date
 import java.util.Locale
 
 private const val KEY_ORDER = "order"
+private const val KEY_SCROLL_ANCHOR = "shelf_scroll_anchor"
+private const val KEY_PAGED_PAGE = "shelf_paged_page"
 
 sealed interface ImportUiState {
     data object Idle : ImportUiState
@@ -162,7 +165,10 @@ data class BackupState(
 )
 
 @OptIn(FlowPreview::class)
-class ShelfViewModel(application: Application) : AndroidViewModel(application) {
+class ShelfViewModel(
+    application: Application,
+    private val savedStateHandle: SavedStateHandle
+) : AndroidViewModel(application) {
 
     private val repo = (application as MangaShelfApp).repository
     private val context = application.applicationContext
@@ -170,10 +176,50 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
     private val prefs = application.getSharedPreferences("shelf", Context.MODE_PRIVATE)
 
     private val _order = MutableStateFlow(
-        ShelfOrder.fromStorage(prefs.getString(KEY_ORDER, null))
+        runCatching { ShelfOrder.fromStorage(prefs.getString(KEY_ORDER, null)) }
+            .getOrDefault(ShelfOrder())
     )
     /** 当前书架排序（持久化，重进 App 保持） */
     val order: StateFlow<ShelfOrder> = _order.asStateFlow()
+
+    /** v1.6.7：固定漫画排序（默认开）。开启时顺序以 _pinnedIds 为准，阅读进度不再影响位置。 */
+    private val _pinOrder = MutableStateFlow(ShelfPinPrefs.enabled(context))
+    val pinOrder: StateFlow<Boolean> = _pinOrder.asStateFlow()
+
+    /** 固定顺序快照（有序的漫画 ID）。只在开关打开时用于展示，关闭后保留到下次开启时重捕。 */
+    private val _pinnedIds = MutableStateFlow(ShelfPinPrefs.pinnedIds(context))
+
+    /** v1.6.7：书架展示模式（下滑列表 / 切页翻页）。 */
+    private val _displayMode = MutableStateFlow(ShelfDisplayPrefs.load(context))
+    val displayMode: StateFlow<ShelfDisplayMode> = _displayMode.asStateFlow()
+
+    /**
+     * 切页模式当前页（0 起始）。放在 ViewModel 里，进入阅读页再回来不会丢；
+     * 同时尽力写入 SavedStateHandle：进程被系统回收后若任务被恢复，能从原页继续。
+     */
+    private val _pagedPage = MutableStateFlow(
+        runCatching { savedStateHandle.get<Int>(KEY_PAGED_PAGE) ?: 0 }
+            .getOrNull()
+            ?.coerceAtLeast(0)
+            ?: 0
+    )
+    val pagedPage: StateFlow<Int> = _pagedPage.asStateFlow()
+
+    /**
+     * 下滑书架的浏览锚点（只作用于当前 layout 的 Lazy 列表）。
+     * 正常进出 Reader 靠 Activity 级 ViewModel 在内存中保留；SavedStateHandle 是进程回收后的
+     * 尽力恢复（系统有保存实例状态时才会带上）。不读磁盘缓存：避免为每个滚动像素写文件，
+     * 也避免把上一次搜索/旧书单的像素位置套到新会话。
+     */
+    private val _scrollAnchor = MutableStateFlow(
+        runCatching { parseShelfScrollAnchor(savedStateHandle.get<String>(KEY_SCROLL_ANCHOR)) }
+            .getOrNull()
+    )
+    val scrollAnchor: StateFlow<ShelfScrollAnchor?> = _scrollAnchor.asStateFlow()
+
+    /** 条件变化（搜索词/排序/展示模式/布局）时递增；UI 只重建滚动区 state 以回到顶部，不改书单本身。 */
+    private val _browseResetVersion = MutableStateFlow(0)
+    val browseResetVersion: StateFlow<Int> = _browseResetVersion.asStateFlow()
 
     private val _queryInput = MutableStateFlow("")
 
@@ -187,12 +233,23 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
         .debounce(300)
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
+    /**
+     * 完整书架（未搜索过滤、未冻结排序）的原始流。
+     * 冻结顺序/切换排序时需要基于“全部书”重捕快照，不能只拿当前搜索结果。
+     */
+    private val rawBooks: StateFlow<List<Book>> = repo.observeBooks()
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val books: StateFlow<List<Book>> = combine(
-        repo.observeBooks(),
+        rawBooks,
         _order,
+        _pinOrder,
+        _pinnedIds,
         query
-    ) { list, order, keyword ->
-        val sorted = order.apply(list)
+    ) { list, order, pinned, pinnedIds, keyword ->
+        // 固定开启时按快照排序：阅读进度/最后阅读时间怎么变都不会挪动书的位置。
+        // 关闭后走原来的 apply（RECENT 按 lastReadAt 置顶），其余排序键相同也用 ID 兜底。
+        val sorted = if (pinned) order.applyPinned(list, pinnedIds).books else order.apply(list)
         val key = keyword.trim()
         if (key.isEmpty()) {
             sorted
@@ -221,7 +278,10 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
 
     /** 边打字边过滤，不需要额外点搜索按钮 */
     fun setQuery(keyword: String) {
+        // 首次进入/从阅读页返回时 ShelfScreen 也会调用 setQuery("")；关键词实际没变就不清锚点。
+        if (_queryInput.value.trim() == keyword.trim()) return
         _queryInput.value = keyword
+        resetBrowsePosition()
     }
 
     private val _importState = MutableStateFlow<ImportUiState>(ImportUiState.Idle)
@@ -336,7 +396,10 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
     val covers: StateFlow<Map<Long, String>> = _covers.asStateFlow()
 
     /** 封面质量（v1.5.5）：默认缩略图，切换后立刻重算整张封面表 */
-    private val _coverQuality = MutableStateFlow(CoverPrefs.load(getApplication()))
+    private val _coverQuality = MutableStateFlow(
+        // 配置类型异常/读取失败时退回省内存的缩略图，绝不把 ViewModel 构造/启动带崩。
+        runCatching { CoverPrefs.load(getApplication()) }.getOrDefault(CoverQuality.THUMB)
+    )
     val coverQuality: StateFlow<CoverQuality> = _coverQuality.asStateFlow()
 
     fun setCoverQuality(quality: CoverQuality) {
@@ -380,6 +443,33 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
 
         checkInterrupted()
         refreshCovers()
+        maintainPinnedOrder()
+    }
+
+    /**
+     * Lazy 列表每次滚动停下的位置都写进内存 StateFlow；同一个值不重复写。
+     * SavedStateHandle 只在系统保存实例状态/回收进程时由框架带走，正常应用退出不会持久化。
+     */
+    fun updateScrollAnchor(anchor: ShelfScrollAnchor?) {
+        if (_scrollAnchor.value == anchor) return
+        _scrollAnchor.value = anchor
+        runCatching {
+            if (anchor == null) {
+                savedStateHandle.remove<String>(KEY_SCROLL_ANCHOR)
+            } else {
+                savedStateHandle[KEY_SCROLL_ANCHOR] = anchor.toStorageString()
+            }
+        }
+    }
+
+    /**
+     * 主动改变浏览条件时调用：丢掉锚点并递增版本号。
+     * 滚动区用 version 作 key，下一次组合直接以顶部为初值重建（不会先滚回旧位置再跳回顶部）。
+     */
+    fun resetBrowsePosition() {
+        _scrollAnchor.value = null
+        runCatching { savedStateHandle.remove<String>(KEY_SCROLL_ANCHOR) }
+        _browseResetVersion.value += 1
     }
 
     /**
@@ -395,6 +485,80 @@ class ShelfViewModel(application: Application) : AndroidViewModel(application) {
         }
         _order.value = next
         prefs.edit().putString(KEY_ORDER, next.storageKey()).apply()
+        // 固定开启时，用户主动换排序/方向就是“就要现在这个顺序”：立刻重排并重捕快照。
+        // 日常的阅读进度写入不会走这里，所以不会改变冻结顺序。
+        if (_pinOrder.value) {
+            val captured = next.apply(rawBooks.value).map { it.id }
+            _pinnedIds.value = captured
+            ShelfPinPrefs.savePinnedIds(context, captured)
+        }
+        // 主排序/方向已经主动改变：旧位置不再有意义，重新从顶部开始。
+        resetBrowsePosition()
+    }
+
+    /**
+     * 切换「固定漫画排序」，立即生效：
+     * - 开启：立刻冻结当前（未搜索过滤的）书架顺序，之后阅读返回不置顶；
+     * - 关闭：立刻按当前排序（默认「最近阅读」）重排，最近读过的书回到最前。
+     */
+    fun setPinOrder(enabled: Boolean) {
+        if (_pinOrder.value == enabled) return
+        if (enabled) {
+            val captured = _order.value.apply(rawBooks.value).map { it.id }
+            _pinnedIds.value = captured
+            ShelfPinPrefs.savePinnedIds(context, captured)
+        }
+        _pinOrder.value = enabled
+        ShelfPinPrefs.saveEnabled(context, enabled)
+    }
+
+    /**
+     * 切换展示模式：按「回到第一页」处理。
+     * 列表的滚动像素与翻页页码没有可靠映射，两种模式的单页容量/分页口径也不同；
+     * 统一从第一页开始最可预期，也避免用旧页码落到越界/错位的一页。
+     * 只是点进漫画再返回时并没有切换模式，所以仍保留上次的页码（存在 ViewModel）。
+     */
+    fun setDisplayMode(mode: ShelfDisplayMode) {
+        if (_displayMode.value == mode) return
+        _displayMode.value = mode
+        ShelfDisplayPrefs.save(context, mode)
+        _pagedPage.value = 0
+        runCatching { savedStateHandle[KEY_PAGED_PAGE] = 0 }
+        resetBrowsePosition()
+    }
+
+    fun setPagedPage(index: Int) {
+        val next = index.coerceAtLeast(0)
+        if (_pagedPage.value == next) return
+        _pagedPage.value = next
+        runCatching { savedStateHandle[KEY_PAGED_PAGE] = next }
+    }
+
+    /**
+     * 把「删书 / 加新书 / 刚开启固定」后清理过的新快照写回 prefs。
+     * 不阻断 UI：collectLatest 状态相同就停，写入失败只会让下一次重新计算时再兜底。
+     */
+    private fun maintainPinnedOrder() {
+        viewModelScope.launch {
+            try {
+                combine(rawBooks, _order, _pinOrder, _pinnedIds) { list, order, pinned, ids ->
+                    if (!pinned || list.isEmpty()) {
+                        null
+                    } else {
+                        order.applyPinned(list, ids).ids
+                    }
+                }.collectLatest { ids ->
+                    if (ids != null && ids != _pinnedIds.value) {
+                        _pinnedIds.value = ids
+                        ShelfPinPrefs.savePinnedIds(context, ids)
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // 快照维护是附属逻辑：出错保留上一次顺序，不让后台异常影响书架展示。
+            }
+        }
     }
 
     // ------------------------------------------------------------------
