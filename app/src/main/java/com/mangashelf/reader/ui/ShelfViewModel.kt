@@ -217,6 +217,13 @@ class ShelfViewModel(
     )
     val scrollAnchor: StateFlow<ShelfScrollAnchor?> = _scrollAnchor.asStateFlow()
 
+    /**
+     * 滚动区初始化时读取一次当前锚点快照（不是持续订阅）。
+     * 刻意不在组合里 collect：每滚动一个像素都触发重组代价太大；这里只在 LazyState
+     * 重建（例如从阅读页返回）时读一次，之后由 scrollAnchor 的 snapshotFlow 写回。
+     */
+    fun currentScrollAnchor(): ShelfScrollAnchor? = _scrollAnchor.value
+
     /** 条件变化（搜索词/排序/展示模式/布局）时递增；UI 只重建滚动区 state 以回到顶部，不改书单本身。 */
     private val _browseResetVersion = MutableStateFlow(0)
     val browseResetVersion: StateFlow<Int> = _browseResetVersion.asStateFlow()

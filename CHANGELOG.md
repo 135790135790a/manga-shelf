@@ -21,7 +21,8 @@
 
 - 初轮：`compileDebugKotlin` BUILD SUCCESSFUL；`assembleRelease` BUILD SUCCESSFUL（16m 24s）；单测 `OK (17 tests)`。浏览位置增补后重编：`compileDebugKotlin` BUILD SUCCESSFUL（5m 29s）、`compileDebugUnitTestKotlin` BUILD SUCCESSFUL、`assembleRelease` BUILD SUCCESSFUL（8m 14s，48 tasks：12 executed，36 up-to-date）；JUnitCore `OK (26 tests)`。标准 `testDebugUnitTest` 在本机因离线缓存缺少 junit/hamcrest jar、Gradle 测试 worker 中文路径编码问题未直接跑通（未改项目依赖规避）。
 - `verify-release.ps1`（重编后包）：包名、版本 `1.6.7` / versionCode `29`、minSdk 24 / targetSdk 34、大小、签名证书校验均通过；唯一失败是权限白名单的 `SET_WALLPAPER`（`AndroidManifest.xml:23` 既有声明，v1.6.5、v1.6.6 的 APK 也用同样权限），属旧脚本白名单过时、非本次引入，未改脚本。
-- APK `漫画书架-v1.6.7.apk`（按确认覆盖旧包）：`10,042,654` 字节（约 9.58 MB），SHA-256 `B205D1F4E2CBEC77AE62D2499D19650B5B622C603AF3FAF5B9D3BAF85EEFDCC9`；`verify-release.ps1` 显示的哈希与之相同。
+- APK `漫画书架-v1.6.7.apk`（按确认覆盖旧包；GitHub 首发 lint 修复后于 2026-12-23 重编覆盖）：`10,042,618` 字节（约 9.58 MB），SHA-256 `361B46D3EF56B7939154E463758643CDAE58FDBE43AB8FD4B90D78860340E48C`；`verify-release.ps1` 显示的哈希与之相同。
+- 2026-12-23 GitHub 发布：main 与 `v1.6.7` tag 已推送，Release 已发布。首次 tag 工作流的 `lintRelease` 因 3 处 `StateFlowValueCalledInComposition`（在组合中直接读 `viewModel.scrollAnchor.value`）失败；改为从 `ShelfViewModel.currentScrollAnchor()` 读取一次性快照（行为不变，不订阅滚动）后重新构建并更新 tag，最终 APK 为上一条的大小和哈希。
 - 真机未验证（`adb devices` 为空）；逐条定位、改动说明与 P0/P1 自测清单见 `测试报告-v1.6.7.md`（增补见第 6 节）。
 
 ### 增补 — 漫画列表浏览位置保留（2026-12-22）

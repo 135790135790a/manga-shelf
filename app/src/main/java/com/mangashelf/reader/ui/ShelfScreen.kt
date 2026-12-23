@@ -755,7 +755,7 @@ fun ShelfScreen(
                 key(browseResetVersion) {
                     when (layout) {
                         ShelfLayout.GRID -> {
-                            val scrollTarget = viewModel.scrollAnchor.value
+                            val scrollTarget = viewModel.currentScrollAnchor()
                                 ?.resolveScrollTarget(layout, books, continueBook != null)
                             val gridState = rememberLazyGridState(
                                 initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
@@ -817,7 +817,7 @@ fun ShelfScreen(
                         }
 
                         ShelfLayout.LIST -> {
-                            val scrollTarget = viewModel.scrollAnchor.value
+                            val scrollTarget = viewModel.currentScrollAnchor()
                                 ?.resolveScrollTarget(layout, books, continueBook != null)
                             val listState = rememberLazyListState(
                                 initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
@@ -876,7 +876,7 @@ fun ShelfScreen(
                         }
 
                         ShelfLayout.STAGGERED -> {
-                            val scrollTarget = viewModel.scrollAnchor.value
+                            val scrollTarget = viewModel.currentScrollAnchor()
                                 ?.resolveScrollTarget(layout, books, continueBook != null)
                             val staggeredState = rememberLazyStaggeredGridState(
                                 initialFirstVisibleItemIndex = scrollTarget?.index ?: 0,
