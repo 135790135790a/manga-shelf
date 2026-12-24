@@ -39,6 +39,7 @@ object PagePrefs {
     private const val KEY_SENSITIVITY = "page_sensitivity"
     private const val KEY_VOLUME_KEYS = "volume_keys"
     private const val KEY_LONG_PRESS_TURN = "long_press_turn"
+    private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
 
     fun sensitivity(context: Context): PageSensitivity = runCatching {
         val raw = prefs(context).getString(KEY_SENSITIVITY, null)
@@ -68,6 +69,17 @@ object PagePrefs {
 
     fun setLongPressTurn(context: Context, enabled: Boolean) {
         prefs(context).edit().putBoolean(KEY_LONG_PRESS_TURN, enabled).apply()
+    }
+
+    /** 阅读页保持屏幕常亮，默认开启；读取失败或旧版本没有该键时同样按开启处理。 */
+    fun keepScreenOn(context: Context): Boolean = runCatching {
+        prefs(context).getBoolean(KEY_KEEP_SCREEN_ON, true)
+    }.getOrDefault(true)
+
+    fun setKeepScreenOn(context: Context, enabled: Boolean) {
+        runCatching {
+            prefs(context).edit().putBoolean(KEY_KEEP_SCREEN_ON, enabled).apply()
+        }
     }
 
     private fun prefs(context: Context) =

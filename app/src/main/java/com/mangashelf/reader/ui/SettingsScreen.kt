@@ -102,6 +102,9 @@ fun SettingsScreen(
     var longPressTurn by remember {
         mutableStateOf(runCatching { PagePrefs.longPressTurn(context) }.getOrDefault(false))
     }
+    var keepScreenOn by remember {
+        mutableStateOf(runCatching { PagePrefs.keepScreenOn(context) }.getOrDefault(true))
+    }
     var folderMode by remember {
         mutableStateOf(
             runCatching { ImportSortPrefs.folderMode(context) }.getOrDefault(PageSortMode.NATURAL)
@@ -265,6 +268,12 @@ fun SettingsScreen(
                 SwitchRow("长按连翻", "按住屏幕边缘连续翻页", longPressTurn) {
                     longPressTurn = it
                     PagePrefs.setLongPressTurn(context, it)
+                }
+            }
+            item {
+                SwitchRow("阅读时保持常亮", "进入阅读页后屏幕不自动熄灭", keepScreenOn) {
+                    keepScreenOn = it
+                    PagePrefs.setKeepScreenOn(context, it)
                 }
             }
             item {
@@ -489,7 +498,7 @@ fun SettingsScreen(
         AlertDialog(
             onDismissRequest = { confirmReset = false },
             title = { Text("恢复默认设置") },
-            text = { Text("主题、书架视图、展示模式、封面质量、固定排序、手势、导入排序、护眼、搜索历史都会复位。图书与阅读进度不受影响。") },
+            text = { Text("主题、书架视图、展示模式、封面质量、固定排序、手势、阅读常亮、导入排序、护眼、搜索历史都会复位。图书与阅读进度不受影响。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmReset = false
@@ -501,6 +510,7 @@ fun SettingsScreen(
                     PagePrefs.setSensitivity(context, PageSensitivity.MEDIUM)
                     PagePrefs.setVolumeKeys(context, true)
                     PagePrefs.setLongPressTurn(context, false)
+                    PagePrefs.setKeepScreenOn(context, true)
                     ImportSortPrefs.saveFolder(context, PageSortMode.NATURAL, true)
                     ImportSortPrefs.saveImage(context, PageSortMode.NATURAL, true)
                     EyeCarePrefs.resetAll(context)
@@ -510,6 +520,7 @@ fun SettingsScreen(
                     sensitivity = PageSensitivity.MEDIUM
                     volumeKeys = true
                     longPressTurn = false
+                    keepScreenOn = true
                     folderMode = PageSortMode.NATURAL
                     folderAsc = true
                     imageMode = PageSortMode.NATURAL

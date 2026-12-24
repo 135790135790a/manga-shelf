@@ -735,7 +735,6 @@ fun ShelfScreen(
                 PagedShelf(
                     books = books,
                     covers = covers,
-                    layout = layout,
                     showCover = !safeMode,
                     selection = selection,
                     initialPage = pagedPage,

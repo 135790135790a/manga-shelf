@@ -7,6 +7,8 @@ import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -109,6 +111,9 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
@@ -139,6 +144,8 @@ fun ReaderScreen(bookId: Long, onBack: () -> Unit, onManagePages: () -> Unit = {
         factory = ReaderViewModelFactory(app.repository, bookId)
     )
     val book by viewModel.book.collectAsStateWithLifecycle()
+    val keepScreenOn = remember(context) { PagePrefs.keepScreenOn(context) }
+    ReaderKeepScreenOn(keepScreenOn)
 
     val currentBook = book
     if (currentBook == null) {
@@ -152,6 +159,65 @@ fun ReaderScreen(bookId: Long, onBack: () -> Unit, onManagePages: () -> Unit = {
         }
     } else {
         ReaderContent(viewModel = viewModel, book = currentBook, onBack = onBack, onManagePages = onManagePages)
+    }
+}
+
+private const val KEEP_SCREEN_ON_TAG = "ReaderKeepScreenOn"
+
+/**
+ * 只在阅读页持有 FLAG_KEEP_SCREEN_ON（不申请权限，也不用 WakeLock）。
+ *
+ * 用 Window Flag 而不是 WakeLock：屏幕常亮只需要“窗口可见时别熄屏”，系统会随窗口/
+ * 生命周期自动管理；WakeLock 需要额外权限且必须严格配对释放，出错时更容易耗电。
+ * ON_STOP / ON_DESTROY / 离开页面都会清除 flag，重新回到前台且开关开启时才加回；
+ * 任何失败只记录日志，不影响阅读页。
+ */
+@Composable
+private fun ReaderKeepScreenOn(enabled: Boolean) {
+    val view = LocalView.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, view, enabled) {
+        val window = view.context.findActivity()?.window
+        var flagApplied = false
+
+        fun applyFlag() {
+            if (!enabled || flagApplied) return
+            val target = window ?: return
+            runCatching {
+                target.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                flagApplied = true
+            }.onFailure { Log.w(KEEP_SCREEN_ON_TAG, "无法为阅读页开启屏幕常亮", it) }
+        }
+
+        fun clearFlag() {
+            if (!flagApplied) return
+            val target = window
+            if (target == null) {
+                flagApplied = false
+                return
+            }
+            runCatching {
+                target.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }.onFailure { Log.w(KEEP_SCREEN_ON_TAG, "无法清除阅读页屏幕常亮", it) }
+            flagApplied = false
+        }
+
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> applyFlag()
+                Lifecycle.Event.ON_STOP -> clearFlag()
+                Lifecycle.Event.ON_DESTROY -> clearFlag()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            applyFlag()
+        }
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            clearFlag()
+        }
     }
 }
 

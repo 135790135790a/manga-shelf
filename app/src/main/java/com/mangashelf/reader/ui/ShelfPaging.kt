@@ -1,8 +1,6 @@
 package com.mangashelf.reader.ui
 
 import android.content.Context
-import kotlin.math.floor
-import kotlin.math.max
 
 /** 书架展示方式。默认沿用原来的下滑列表。 */
 enum class ShelfDisplayMode(val label: String, val description: String) {
@@ -80,25 +78,38 @@ sealed interface JumpValidation {
  * 页码对外是 1 起始，PagerState 内部是 0 起始，入口处统一转换。
  */
 object ShelfPaging {
-    private const val TITLE_LINE_DP = 20f          // MaterialTheme.typography.titleSmall.lineHeight
-    private const val LABEL_LINE_DP = 16f         // MaterialTheme.typography.labelSmall.lineHeight
-    private const val LIST_COVER_HEIGHT_DP = 78f
-    private const val LIST_SPACING_DP = 10f
-    private const val GRID_COVER_RATIO = 0.72f
-    private const val STAGGERED_MIN_COVER_RATIO = 0.60f
-    private const val GRID_COLUMNS = 2
-    private const val GRID_HORIZONTAL_GAP_DP = 12f
-    private const val GRID_VERTICAL_GAP_DP = 18f
+    /**
+     * 切页模式固定 2×2：每页 4 本。
+     * 页面容量、总页数、页码条、自定义跳页范围都只依赖这组常量，改布局时不会再漏改页码。
+     */
+    const val PAGED_COLUMNS = 2
+    const val PAGED_ROWS = 2
+    const val ITEMS_PER_PAGE = PAGED_COLUMNS * PAGED_ROWS
 
-    /** 0 本 / 非法单页容量都返回 0 页，调用方据此显示空态，绝不拿 0 做除数。 */
-    fun totalPages(itemCount: Int, pageSize: Int): Int {
-        if (itemCount <= 0 || pageSize <= 0) return 0
+    /**
+     * 空书架也返回 1 页（UI 走空态、不显示页码条），总页数绝不返回 0 或负数。
+     * 非法 pageSize 同样兜底成 1 页，避免调用方拿 0 做除数。
+     */
+    fun totalPages(itemCount: Int, pageSize: Int = ITEMS_PER_PAGE): Int {
+        if (itemCount <= 0 || pageSize <= 0) return 1
         return 1 + (itemCount - 1) / pageSize
     }
 
     fun clampPage(index: Int, totalPages: Int): Int {
         if (totalPages <= 0) return 0
         return index.coerceIn(0, totalPages - 1)
+    }
+
+    /**
+     * 返回某一页在 books 中的下标闭区间。
+     * 最后一页只包含实际剩余的书；空数据、负页码或超出总页数都返回空区间，绝不越界。
+     */
+    fun pageBounds(itemCount: Int, pageIndex: Int, pageSize: Int = ITEMS_PER_PAGE): IntRange {
+        if (itemCount <= 0 || pageIndex < 0 || pageSize <= 0) return IntRange(0, -1)
+        val start = pageIndex.toLong() * pageSize.toLong()
+        if (start >= itemCount.toLong()) return IntRange(0, -1)
+        val endExclusive = minOf(start + pageSize.toLong(), itemCount.toLong())
+        return start.toInt()..(endExclusive.toInt() - 1)
     }
 
     fun validateCustomJump(raw: String, totalPages: Int): JumpValidation {
@@ -110,58 +121,5 @@ object ShelfPaging {
             return JumpValidation.Invalid("请输入 1 到 $totalPages 之间的页码")
         }
         return JumpValidation.Valid(page)
-    }
-
-    /**
-     * 按屏幕可用区域 + 当前卡片布局，保守估算一页能完整放下的漫画数。
-     *
-     * 宽度/高度是 Scaffold 扣掉顶栏和底栏后，再扣掉页面边距的 dp：
-     * - 底部 88dp 是给悬浮「导入漫画」按钮留出的安全区（FAB 会抬到底栏上方，仍会盖住页尾）；
-     * - 网格/瀑布流按标题最多两行、且显示阅读进度条的最坏高度算；
-     * - 瀑布流的封面比例 0.60~0.78 不等，取 0.60（封面最高）做容量上限；
-     * - 窗口过小至少保留 1 本，否则页面数会变 0，出现有书却空白的页。
-     */
-    fun pageCapacity(
-        layout: ShelfLayout,
-        usableWidthDp: Float,
-        usableHeightDp: Float,
-        fontScale: Float = 1f
-    ): Int {
-        val width = usableWidthDp.takeIf { it.isFinite() && it > 0f } ?: 0f
-        val height = usableHeightDp.takeIf { it.isFinite() && it > 0f } ?: 0f
-        val scale = fontScale.takeIf { it.isFinite() && it > 0f } ?: 1f
-        val titleHeight = TITLE_LINE_DP * 2f * scale
-        val labelHeight = LABEL_LINE_DP * scale
-        val textBlock = titleHeight + 4f + labelHeight
-
-        val capacity = when (layout) {
-            ShelfLayout.LIST -> {
-                val textWithProgress = textBlock + 6f + 3f
-                val itemHeight = 16f + max(LIST_COVER_HEIGHT_DP, textWithProgress)
-                val rows = fitRows(height, itemHeight, LIST_SPACING_DP)
-                rows
-            }
-
-            ShelfLayout.GRID, ShelfLayout.STAGGERED -> {
-                val columnWidth = (width - GRID_HORIZONTAL_GAP_DP) / GRID_COLUMNS
-                val innerWidth = max(0f, columnWidth - 16f)
-                val ratio = if (layout == ShelfLayout.STAGGERED) {
-                    STAGGERED_MIN_COVER_RATIO
-                } else {
-                    GRID_COVER_RATIO
-                }
-                val cardHeight = 16f + innerWidth / ratio + 8f + textBlock + 8f + 3f
-                val rows = fitRows(height, cardHeight, GRID_VERTICAL_GAP_DP)
-                rows * GRID_COLUMNS
-            }
-        }
-        return max(1, capacity)
-    }
-
-    private fun fitRows(availableHeightDp: Float, itemHeightDp: Float, spacingDp: Float): Int {
-        if (availableHeightDp <= 0f || itemHeightDp <= 0f) return 0
-        if (availableHeightDp < itemHeightDp) return 0
-        return floor((availableHeightDp + spacingDp) / (itemHeightDp + spacingDp)).toInt()
-            .coerceAtLeast(0)
     }
 }

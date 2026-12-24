@@ -2,7 +2,9 @@ package com.mangashelf.reader.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -10,27 +12,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.grid.GridCells
-import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
-import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
-import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -48,29 +48,35 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.ColorPainter
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import com.mangashelf.reader.data.Book
+import com.mangashelf.reader.ui.theme.ComicScrim
 import kotlinx.coroutines.flow.distinctUntilChanged
+import java.io.File
 
 /** 一次翻页目标。nonce 让「连续点同一个页码」也能重新触发跳页动画。page 从 0 开始。 */
 internal data class PagerJump(val page: Int, val nonce: Int)
 
 /**
- * 切页/翻页模式的书架。
+ * 切页/翻页模式的书架（v1.6.7 改版）。
  *
- * 一页 = 一屏，由屏幕可用宽高 + 当前布局（网格/列表/瀑布流）+ 字体缩放算出容量。
- * 每页只展示固定数量、禁止页内滚动：这样「返回原页码」就等价于回到原来的整页位置。
- * 页码、当前页都存在 ViewModel 的 StateFlow 里，离开书架去阅读页再回来不会回到第一页。
+ * 固定 2×2 网格，每页 4 本：容量统一来自 ShelfPaging.ITEMS_PER_PAGE，总页数、页码条、
+ * 自定义跳页范围都跟着同一组常量走。每页一屏完整展示、禁止页内滚动，所以「返回原页码」
+ * 就等于回到原来的整页位置；当前页仍由 ViewModel 的 pagedPage 保存。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PagedShelf(
     books: List<Book>,
     covers: Map<Long, String>,
-    layout: ShelfLayout,
     showCover: Boolean,
     selection: Set<Long>,
     initialPage: Int,
@@ -81,122 +87,245 @@ internal fun PagedShelf(
     onBookLongClick: (Long) -> Unit
 ) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        // 与容量公式共用同一组边距：左右各 16，顶部 8，底部 88（给悬浮导入按钮留出的安全区）。
-        val usableWidth = (maxWidth - 32.dp).coerceAtLeast(0.dp).value
-        val usableHeight = (maxHeight - 8.dp - 88.dp).coerceAtLeast(0.dp).value
-        val capacity = ShelfPaging.pageCapacity(
-            layout = layout,
-            usableWidthDp = usableWidth,
-            usableHeightDp = usableHeight,
-            fontScale = LocalDensity.current.fontScale
+        // 可用高度很紧时（小屏横屏）收紧间距，把更多高度让给卡片。
+        val gridGap = if (maxWidth < 360.dp || maxHeight < 480.dp) 8.dp else 12.dp
+        // 总页数永远 >= 1，空书架由 ShelfScreen 的 EmptyShelf 分支处理。
+        val totalPages = ShelfPaging.totalPages(books.size)
+        val safeInitial = ShelfPaging.clampPage(initialPage, totalPages)
+        val pagerState = rememberPagerState(
+            initialPage = safeInitial,
+            pageCount = { totalPages }
         )
-        val totalPages = ShelfPaging.totalPages(books.size, capacity)
+        val latestOnPageChanged by rememberUpdatedState(onPageChanged)
+        val latestOnTotalPagesChanged by rememberUpdatedState(onTotalPagesChanged)
 
-        if (totalPages == 0) {
-            // 空数据/异常窄窗口兜底：绝不创建 pageCount=0 的 Pager。
-            LaunchedEffect(totalPages) { onTotalPagesChanged(0) }
-        } else {
-            val safeInitial = ShelfPaging.clampPage(initialPage, totalPages)
-            val pagerState = rememberPagerState(
-                initialPage = safeInitial,
-                pageCount = { totalPages }
+        // 数据增删/搜索过滤导致总页数减少时，把当前页夹回最后一页，避免空白页。
+        LaunchedEffect(totalPages) {
+            latestOnTotalPagesChanged(totalPages)
+            if (pagerState.currentPage > totalPages - 1) {
+                pagerState.scrollToPage(totalPages - 1)
+            }
+        }
+
+        // 左右滑动、按钮、页码条最终都只改 PagerState；这里把真实页码同步回 ViewModel。
+        LaunchedEffect(pagerState) {
+            snapshotFlow { pagerState.currentPage }
+                .distinctUntilChanged()
+                .collect { latestOnPageChanged(it) }
+        }
+
+        // 新请求会取消上一段动画；快速连点只会落到最后一个目标，不会叠加/错位。
+        LaunchedEffect(jumpRequest) {
+            val request = jumpRequest ?: return@LaunchedEffect
+            val target = request.page.coerceIn(0, totalPages - 1)
+            if (pagerState.currentPage != target || pagerState.isScrollInProgress) {
+                pagerState.animateScrollToPage(target)
+            }
+        }
+
+        HorizontalPager(
+            state = pagerState,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val bounds = ShelfPaging.pageBounds(books.size, page)
+            val pageBooks = if (bounds.isEmpty()) emptyList()
+            else books.subList(bounds.first, bounds.last + 1).toList()
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalArrangement = Arrangement.spacedBy(gridGap)
+                ) {
+                    repeat(ShelfPaging.PAGED_ROWS) { row ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(gridGap)
+                        ) {
+                            repeat(ShelfPaging.PAGED_COLUMNS) { column ->
+                                val index = row * ShelfPaging.PAGED_COLUMNS + column
+                                val book = pageBooks.getOrNull(index)
+                                if (book == null) {
+                                    // 最后一页不足四本：空位保持同尺寸，不拉伸现有卡片。
+                                    Spacer(Modifier.weight(1f).fillMaxHeight())
+                                } else {
+                                    PagedBookCard(
+                                        book = book,
+                                        coverPath = covers[book.id].orEmpty(),
+                                        showCover = showCover,
+                                        selected = selection.contains(book.id),
+                                        onClick = { onBookClick(book.id) },
+                                        onLongClick = { onBookLongClick(book.id) },
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight()
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 2×2 切页模式的卡片。与列表模式的 BookCard 同一套圆角/选中边框/角标样式，
+ * 但尺寸完全由格子决定：可用宽高均分给四张卡，封面用 ContentScale.Crop 等比裁切。
+ *
+ * 高度不足时逐级降级（两行标题 → 一行标题 → 只显示封面），保证任何尺寸下四张卡都
+ * 装得下且不互相覆盖、不把标题/说明挤出框外。
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PagedBookCard(
+    book: Book,
+    coverPath: String,
+    showCover: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(14.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surface)
+            .then(
+                if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, shape)
+                else Modifier
             )
-            val latestOnPageChanged by rememberUpdatedState(onPageChanged)
-            val latestOnTotalPagesChanged by rememberUpdatedState(onTotalPagesChanged)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
+            .padding(6.dp)
+    ) {
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val density = LocalDensity.current
+            val compact = maxWidth < 150.dp || maxHeight < 220.dp
+            val titleStyle = MaterialTheme.typography.titleSmall.copy(
+                fontSize = if (compact) 13.sp else 14.sp,
+                lineHeight = if (compact) 16.sp else 18.sp
+            )
+            val labelStyle = MaterialTheme.typography.labelSmall.copy(
+                fontSize = if (compact) 10.sp else 11.sp,
+                lineHeight = if (compact) 12.sp else 14.sp
+            )
+            val badgeStyle = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.sp,
+                lineHeight = 11.sp
+            )
+            val titleLine = with(density) { titleStyle.lineHeight.toDp() }
+            val labelLine = with(density) { labelStyle.lineHeight.toDp() }
+            val gapCover = if (compact) 3.dp else 4.dp
+            val gapLine = 2.dp
+            val progressHeight = 2.dp
 
-            // 数据增删/搜索过滤/换布局导致总页数减少时，把当前页夹回最后一页，避免落到空白页。
-            LaunchedEffect(totalPages) {
-                latestOnTotalPagesChanged(totalPages)
-                if (pagerState.currentPage > totalPages - 1) {
-                    pagerState.scrollToPage(totalPages - 1)
-                }
+            // 这里按“最坏情况（两行标题 + 一行说明 + 进度条）”先扣掉文字高度，剩余全部给封面，
+            // 所以文字变多/换行不会把卡片撑出格子，封面也不会被挤到重叠。
+            val fullFixed = titleLine * 2 + gapCover + gapLine + labelLine + gapLine + progressHeight
+            val oneLineFixed = titleLine + gapCover + gapLine + labelLine + gapLine + progressHeight
+            val titleOnlyFixed = titleLine + gapLine
+            val titleLines = if (maxHeight >= fullFixed) 2 else 1
+            val withMeta = maxHeight >= oneLineFixed
+            val withTitle = maxHeight >= titleOnlyFixed
+            val titleGap = if (withMeta) gapCover else gapLine
+            val fixedHeight = when {
+                withMeta -> titleLine * titleLines + titleGap + gapLine + labelLine + gapLine + progressHeight
+                withTitle -> titleLine + titleGap
+                else -> 0.dp
             }
+            val coverHeight = (maxHeight - fixedHeight).coerceAtLeast(0.dp)
 
-            // 左右滑动、按钮翻页、数字跳页最终都只改 PagerState；这里把真实页码同步回 ViewModel。
-            LaunchedEffect(pagerState) {
-                snapshotFlow { pagerState.currentPage }
-                    .distinctUntilChanged()
-                    .collect { latestOnPageChanged(it) }
-            }
-
-            // 新请求会取消上一段动画（animateScrollToPage 内部使用 MutatorMutex），
-            // 所以快速连点多个页码只会停到最后一次点击的目标，不会叠加/错位。
-            LaunchedEffect(jumpRequest) {
-                val request = jumpRequest ?: return@LaunchedEffect
-                val target = request.page.coerceIn(0, totalPages - 1)
-                if (pagerState.currentPage != target || pagerState.isScrollInProgress) {
-                    pagerState.animateScrollToPage(target)
-                }
-            }
-
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val start = page * capacity
-                if (start >= books.size) return@HorizontalPager
-                val end = (start + capacity).coerceAtMost(books.size)
-                val pageBooks = books.subList(start, end).toList()
+            Column(Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 88.dp)
+                        .fillMaxWidth()
+                        .height(coverHeight)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
                 ) {
-                    when (layout) {
-                        ShelfLayout.LIST -> LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            userScrollEnabled = false,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                    AsyncImage(
+                        model = if (showCover) File(coverPath) else null,
+                        contentDescription = book.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                        error = ColorPainter(MaterialTheme.colorScheme.surfaceVariant)
+                    )
+                    if (selected) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                                .padding(4.dp)
                         ) {
-                            items(pageBooks, key = { it.id }) { book ->
-                                BookRow(
-                                    book = book,
-                                    coverPath = covers[book.id].orEmpty(),
-                                    showCover = showCover,
-                                    selected = selection.contains(book.id),
-                                    onClick = { onBookClick(book.id) },
-                                    onLongClick = { onBookLongClick(book.id) }
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Rounded.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
                         }
-
-                        ShelfLayout.GRID -> LazyVerticalGrid(
-                            columns = GridCells.Fixed(2),
-                            modifier = Modifier.fillMaxSize(),
-                            userScrollEnabled = false,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(18.dp)
+                    }
+                    if (book.lastPage > 0) {
+                        Text(
+                            text = "读到 ${book.lastPage + 1} 页",
+                            style = badgeStyle,
+                            color = Color.White,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(6.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(ComicScrim)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                if (withTitle) {
+                    Spacer(Modifier.height(titleGap))
+                    Text(
+                        text = book.title,
+                        style = titleStyle,
+                        maxLines = titleLines,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(titleLine * titleLines)
+                    )
+                    if (withMeta) {
+                        Spacer(Modifier.height(gapLine))
+                        Text(
+                            text = "共 ${book.pageCount} 页 · ${if (book.rtl) "右→左" else "左→右"}",
+                            style = labelStyle,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(labelLine)
+                        )
+                        Spacer(Modifier.height(gapLine))
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(progressHeight)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
                         ) {
-                            items(pageBooks, key = { it.id }) { book ->
-                                BookCard(
-                                    book = book,
-                                    coverPath = covers[book.id].orEmpty(),
-                                    showCover = showCover,
-                                    selected = selection.contains(book.id),
-                                    onClick = { onBookClick(book.id) },
-                                    onLongClick = { onBookLongClick(book.id) }
-                                )
-                            }
-                        }
-
-                        ShelfLayout.STAGGERED -> LazyVerticalStaggeredGrid(
-                            columns = StaggeredGridCells.Fixed(2),
-                            modifier = Modifier.fillMaxSize(),
-                            userScrollEnabled = false,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalItemSpacing = 18.dp
-                        ) {
-                            items(pageBooks, key = { it.id }) { book ->
-                                BookCard(
-                                    book = book,
-                                    coverPath = covers[book.id].orEmpty(),
-                                    showCover = showCover,
-                                    coverRatio = 0.60f + (book.id % 4).toFloat() * 0.06f,
-                                    selected = selection.contains(book.id),
-                                    onClick = { onBookClick(book.id) },
-                                    onLongClick = { onBookLongClick(book.id) }
-                                )
-                            }
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(book.progressFraction)
+                                    .fillMaxHeight()
+                                    .background(MaterialTheme.colorScheme.primary)
+                            )
                         }
                     }
                 }
