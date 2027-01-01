@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.mangashelf.reader.data.EyeScope
 import com.mangashelf.reader.data.GalleryPrefs
 import com.mangashelf.reader.data.SplashPrefs
+import com.mangashelf.reader.ui.BookManageScreen
 import com.mangashelf.reader.ui.FileBrowserScreen
 import com.mangashelf.reader.ui.GalleryDiagnosticsScreen
 import com.mangashelf.reader.ui.GalleryScreen
@@ -48,6 +49,7 @@ class MainActivity : ComponentActivity() {
                 // -1 表示停留在书架；否则为正在阅读的书 id。用 saveable 保证旋转/重建后不丢。
                 var openBookId by rememberSaveable { mutableStateOf(NO_BOOK) }
                 var manageBookId by rememberSaveable { mutableStateOf(NO_BOOK) }
+                var manageShelfOpen by rememberSaveable { mutableStateOf(false) }
                 var browserOpen by rememberSaveable { mutableStateOf(false) }
                 // v1.6.3：图片诊断面板（常驻入口在设置页）
                 var diagOpen by rememberSaveable { mutableStateOf(false) }
@@ -82,6 +84,8 @@ class MainActivity : ComponentActivity() {
                         onBack = { manageBookId = NO_BOOK }
                     )
 
+                    manageShelfOpen -> BookManageScreen(onBack = { manageShelfOpen = false })
+
                     openBookId != NO_BOOK -> ReaderScreen(
                         bookId = openBookId,
                         onBack = { openBookId = NO_BOOK },
@@ -98,6 +102,7 @@ class MainActivity : ComponentActivity() {
                                 onOpenBrowser = { browserOpen = true },
                                 onOpenGallery = { switchWorkspace(GalleryPrefs.WORKSPACE_GALLERY) },
                                 onOpenDiagnostics = { diagOpen = true },
+                                onOpenManage = { manageShelfOpen = true },
                                 themeMode = themeMode,
                                 onThemeChange = { mode ->
                                     themeMode = mode

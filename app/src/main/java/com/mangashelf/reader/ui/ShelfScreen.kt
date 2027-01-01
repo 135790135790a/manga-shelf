@@ -100,6 +100,7 @@ import androidx.documentfile.provider.DocumentFile
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.mangashelf.reader.data.BackupTaskManager
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -113,6 +114,9 @@ import com.mangashelf.reader.data.ImportSortPrefs
 import com.mangashelf.reader.data.PageSortMode
 import com.mangashelf.reader.data.SearchHistory
 import com.mangashelf.reader.export.Exporter
+import com.mangashelf.reader.importer.ArchiveGrouping
+import com.mangashelf.reader.importer.ArchiveScanResult
+import com.mangashelf.reader.importer.FileNames
 import com.mangashelf.reader.importer.FolderImporter
 import com.mangashelf.reader.ui.theme.ComicScrim
 import com.mangashelf.reader.ui.theme.ThemeMode
@@ -133,6 +137,7 @@ fun ShelfScreen(
     onOpenBrowser: () -> Unit,
     onOpenGallery: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenManage: () -> Unit,
     themeMode: ThemeMode,
     onThemeChange: (ThemeMode) -> Unit
 ) {
@@ -160,6 +165,28 @@ fun ShelfScreen(
         val window = (context as? Activity)?.window
         if (importing) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+    }
+
+    // Android 13+ 通知权限：第一次真正开始导入时再问，避免启动就弹权限框。
+    // 拒绝不影响导入：前台服务仍会运行，只是通知栏看不到进度，下面给一句明确提示。
+    val notificationPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(context, "未开启通知权限：导入会继续，但状态栏看不到进度。", Toast.LENGTH_LONG).show()
+        }
+    }
+    var askedNotification by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(importing) {
+        if (!importing || askedNotification ||
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+        ) return@LaunchedEffect
+        askedNotification = true
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     var showImportDialog by remember { mutableStateOf(false) }
@@ -270,11 +297,37 @@ fun ShelfScreen(
         if (uri != null) viewModel.importPdf(uri)
     }
 
-    // CBZ / ZIP 漫画包：压缩包里每张图 = 一页。不同文件管理器给 .cbz 报的 MIME 不一样，都列上
+    // CBZ / ZIP 漫画包：v1.7 先在后台识别分组；只有识别出多本才进入预览，单本仍走原导入路径。
+    // 不同文件管理器给 .cbz 报的 MIME 不一样，都列上。
+    var archiveScanning by remember { mutableStateOf(false) }
+    var archivePreviewRequest by remember { mutableStateOf<Pair<Uri, ArchiveScanResult>?>(null) }
+    val archiveScanScope = rememberCoroutineScope()
     val archivePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) viewModel.importArchive(uri)
+        if (uri != null) {
+            archiveScanScope.launch {
+                archiveScanning = true
+                val scan = runCatching {
+                    withContext(Dispatchers.IO) {
+                        val rawName = FileNames.displayName(context, uri) ?: "未命名漫画"
+                        ArchiveGrouping.scanForPreview(
+                            context = context,
+                            uri = uri,
+                            fallbackTitle = FileNames.stripExtension(rawName),
+                            thumbDir = File(context.cacheDir, "archive_preview")
+                        )
+                    }
+                }.getOrNull()
+                archiveScanning = false
+                if (scan != null && scan.groups.size > 1) {
+                    archivePreviewRequest = uri to scan
+                } else {
+                    // 单本或识别失败：保持原行为（原导入器会继续排序、过滤并给出自己的错误提示）。
+                    viewModel.importArchive(uri)
+                }
+            }
+        }
     }
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenMultipleDocuments()
@@ -403,16 +456,44 @@ fun ShelfScreen(
         }
     }
 
-    val backupState by viewModel.backupState.collectAsStateWithLifecycle()
+    val backupTaskState by BackupTaskManager.state.collectAsStateWithLifecycle()
+    val notifyPermissionForBackup = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            Toast.makeText(context, "未开启通知权限：备份任务会继续，但状态栏看不到进度。", Toast.LENGTH_LONG).show()
+        }
+    }
+    val askBackupNotification: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            notifyPermissionForBackup.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
     val backupCreate = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/zip")
     ) { uri ->
-        if (uri != null) viewModel.exportBackup(uri)
+        if (uri != null) {
+            askBackupNotification()
+            if (!BackupTaskManager.startExport(context, uri)) {
+                Toast.makeText(context, "已有备份任务进行中，请等待完成或先取消", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
     val backupOpen = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
-        if (uri != null) viewModel.restoreBackup(uri)
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            askBackupNotification()
+            if (!BackupTaskManager.startRestore(context, uri)) {
+                Toast.makeText(context, "已有备份任务进行中，请等待完成或先取消", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     // 保存到相册：10+ 直接写；9- 先申请 WRITE_EXTERNAL_STORAGE
@@ -444,6 +525,18 @@ fun ShelfScreen(
         } else {
             viewModel.saveToGallery(book, allPages)
         }
+    }
+
+    // v1.7：导出/恢复进度界面独立于设置页，离开设置页/切后台后仍可回来查看真实进度
+    backupTaskState?.let { st ->
+        BackupTaskDialog(
+            state = st,
+            onPickExport = {
+                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                backupCreate.launch("漫画书架备份-$stamp.zip")
+            },
+            onPickRestore = { backupOpen.launch(arrayOf("*/*")) }
+        )
     }
 
     // v1.5.6：导入历史做成独立整页，饼图要有地方画
@@ -501,10 +594,20 @@ fun ShelfScreen(
                 }
             },
             onExportZip = {
-                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
-                backupCreate.launch("漫画书架备份-$stamp.zip")
+                if (BackupTaskManager.state.value?.running == true) {
+                    Toast.makeText(context, "已有备份任务进行中，请等待完成或先取消", Toast.LENGTH_SHORT).show()
+                } else {
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                    backupCreate.launch("漫画书架备份-$stamp.zip")
+                }
             },
-            onImportZip = { backupOpen.launch(arrayOf("*/*")) },
+            onImportZip = {
+                if (BackupTaskManager.state.value?.running == true) {
+                    Toast.makeText(context, "已有备份任务进行中，请等待完成或先取消", Toast.LENGTH_SHORT).show()
+                } else {
+                    backupOpen.launch(arrayOf("*/*"))
+                }
+            },
             onOpenQueue = {
                 settingsOpen = false
                 showQueue = true
@@ -516,7 +619,8 @@ fun ShelfScreen(
             onOpenDiagnostics = {
                 settingsOpen = false
                 onOpenDiagnostics()
-            }
+            },
+            onOpenManage = onOpenManage
         )
         return
     }
@@ -1085,6 +1189,33 @@ fun ShelfScreen(
         )
     }
 
+    if (archiveScanning) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("正在分析压缩包") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 3.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("正在识别压缩包内的漫画分组与页序…")
+                }
+            },
+            confirmButton = { }
+        )
+    }
+    archivePreviewRequest?.let { (uri, scan) ->
+        ArchiveGroupPreviewDialog(
+            uri = uri,
+            initialGroups = scan.groups,
+            initialThumbnails = scan.thumbnails,
+            onDismiss = { archivePreviewRequest = null },
+            onConfirm = { groups ->
+                archivePreviewRequest = null
+                viewModel.importArchiveGroups(uri, groups)
+            }
+        )
+    }
+
     if (showTagDialog) {
         AlertDialog(
             onDismissRequest = { showTagDialog = false },
@@ -1149,12 +1280,13 @@ fun ShelfScreen(
             onAddFolder = { launchBatchPick() },
             onRemove = { uri -> batchPicks = batchPicks.filterNot { it.uri == uri } },
             onClear = { batchPicks = emptyList() },
-            onStart = {
-                val uris = batchPicks.map { it.uri }
-                batchDialogOpen = false
-                batchPicks = emptyList()
-                batchScanning = false
-                viewModel.importFolders(uris)
+            onStart = { uris ->
+                if (uris.isNotEmpty()) {
+                    batchDialogOpen = false
+                    batchPicks = emptyList()
+                    batchScanning = false
+                    viewModel.importFolders(uris)
+                }
             },
             onDismiss = {
                 batchDialogOpen = false
@@ -1423,34 +1555,6 @@ fun ShelfScreen(
                     LinearProgressIndicator(
                         progress = {
                             if (saving.total == 0) 0f else saving.done.toFloat() / saving.total
-                        },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = { }
-        )
-    }
-
-    // 备份 / 恢复进度
-    val backingUp = backupState
-    if (backingUp != null) {
-        AlertDialog(
-            onDismissRequest = { },
-            title = { Text(backingUp.label) },
-            text = {
-                Column {
-                    Text(
-                        if (backingUp.total > 0) {
-                            "${backingUp.done}/${backingUp.total}"
-                        } else {
-                            "正在处理，备份包含图片，书多时会慢一些…"
-                        }
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = {
-                            if (backingUp.total == 0) 0f else backingUp.done.toFloat() / backingUp.total
                         },
                         modifier = Modifier.fillMaxWidth()
                     )

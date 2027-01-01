@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 13+ 用于显示导入进度通知；用户拒绝也不影响导入本身 -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- v1.6.9：后台导入时短暂持有 CPU 唤醒锁，暂停/结束/销毁时释放。 -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Android 9 及以下把书页写进相册需要它；10+ 走 MediaStore，不需要任何权限 -->
     <uses-permission
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
@@ -58,6 +60,23 @@
             android:name=".service.GalleryImportService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- v1.7：完整备份导出/恢复保活，切后台/锁屏继续跑 -->
+        <service
+            android:name=".service.BackupForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- 导出完成后把应用私有目录里的完整备份共享给用户选择的应用（仅暴露 backups/ 目录） -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
         <!--
             v1.6.4：动图壁纸。系统壁纸 API 只吃静态 Bitmap，动图必须自己是 WallpaperService。

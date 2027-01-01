@@ -1,3 +1,45 @@
+## v1.6.9 — 2027-01-01
+
+> 本轮相对 v1.6.8（versionCode 30）包含分批导入的多选与后台导入、版本更新记录及导入稳定性，并增补五项修复：完整备份/恢复进度与后台、漫画管理拖拽排序、CBZ/ZIP 分组导入、备份 ZLIB 修复与完整性校验、稳定性兜底；versionCode 31。未新增第三方依赖，数据库版本升至 11。
+
+### 新增
+
+- 「分批导入」待导入列表支持长按进入多选：多选状态单击切换勾选，顶部显示已选数量，提供全选、取消全选、退出多选和“批量导入（N 项）”；普通单击/移除/添加文件夹等原操作保留，返回键先退出多选。选择状态用 `Set<String>`（URI 字符串），列表沿用 `LazyColumn`，全选/反选/清理为 O(n)，适配 100+ 项。
+- 设置 → 关于 → **「版本更新记录」**：本机每次首次运行一个新版本记录一次（versionName / versionCode / 更新时间 / 更新说明）；说明优先取内置版本说明，缺省使用明确的缺省文案；新到旧排序、空态、再次启动不重复、重装后按首次安装标记；纯本地 `SharedPreferences`，读写/解析失败只记录日志不阻断启动。首次安装、升级安装、同版本重复启动、降级重装均有单独判定注释。
+
+### 优化
+
+- 后台导入提速与保命：新增 `PageRenderQueue` 有界并发（`MAX_PARALLEL_PAGES = 2`，每路 `Dispatchers.IO`），按索引领取页面、进度加锁后上报、完成后按原顺序以 `out.size` 顺延重命名连续页码；坏页和单张 OOM 跳过不影响其余页，取消时删除自己的临时文件。`FolderImporter.materialize()` 与 `ImageImporter.import()` 均切到并发队列，输出结果与原串行一致。
+- `ImportForegroundService` 增加带 6 小时超时的 `PARTIAL_WAKE_LOCK`（暂停/完成/取消/失败/服务销毁时释放）及进度通知 `setProgress`；保留现有前台服务与暂停/继续动作。Manifest 新增普通权限 `WAKE_LOCK`。
+- 首次进入导入时在 Android 13+ 请求一次 `POST_NOTIFICATIONS`；拒绝时 Toast 说明“导入会继续，但状态栏看不到进度”，不影响流程也不反复打扰。
+- 后台根因（静态定位）：旧导入链路逐页串行、每页多次 SAF 读取+解码+JPEG 压缩；前台服务只挂通知、没有唤醒锁。息屏后 CPU 可休眠/进入 Doze，协程会被暂停或拖慢——**该机制归因标“疑似”**（本机无 Android 设备，未做真机前后对比）；已用并发、唤醒锁、进度通知缓解并给出验证清单。
+
+### 修复
+
+- 中断恢复只取第一批的问题：`InterruptedBatch.batchIds` 记录全部批次，`retryInterrupted()` 按批次恢复所有 PENDING/RUNNING 任务，并改为 `deep=true` 重试文件夹书；累计计数、结束后 `finishBatch` 落库。
+- 单批重试与“重试失败项”的计数原先只看本次子集：改为在旧计数上累加并 `finishBatch` 落库；重试任务的 `QueueItem` 补 `uri` 与 `deep=true`，文件夹书不会再因浅扫描失败。
+- 重试开始后 `importJob` 未挂载导致 `isBusy()` 看不到任务、连点可能并发导入：改为 `importJob = viewModelScope.launch`。
+- 取消导入：`CancellationException` 用 `NonCancellable` 清理当前任务临时目录并把当前任务标为 CANCELLED（已入库的保留为 DONE）；第一页前取消时外层捕获并回到 Idle；修复 `runBatch` 的 `activeTaskId` 归属。
+- 多批全部成功时此前不会释放前台服务/通知；`runBatches` 与单批（`keepService=false`）现在用 `finally` 释放暂停标记并停止服务。启动失败也释放唤醒锁并清掉失效的 service 实例。
+- 导入开始/重试/中断恢复前统一清 `paused` 状态，避免上一次暂停状态让下一次导入一启动就停。
+- `verify-release.ps1` 白名单补上 v1.6.5 起就有却漏列的 `SET_WALLPAPER`，以及本版新增的 `WAKE_LOCK`，脚本重新可用。
+
+### 构建
+
+- `:app:lintRelease --offline` BUILD SUCCESSFUL（11m 19s）；`:app:assembleRelease :app:compileDebugUnitTestKotlin --offline` BUILD SUCCESSFUL（9m 47s，含 `lintVitalRelease`）。
+- 纯 JVM 单测此前实际执行 `OK (69 tests)`（`JUnitCore`，新增 12 个：VersionHistory 5、PageRenderQueue 4、BatchImportSelection 3）。标准 `testDebugUnitTest` 在本机仍被离线缓存与 Gradle worker 的中文路径编码问题阻挡，未改项目依赖，改用同 classpath 的 JUnitCore 手工执行。五项修复新增的 `ArchiveGroupingTest` 6 个 JVM 单测通过。
+- 最终 release APK `漫画书架-v1.6.9-五项修复-release.apk`：`10,186,454` 字节（约 9.7 MB），SHA-256 `BA639D21E5A760B34889F832D362CBF850562E83441B141A772FB872920A0C72`。包名 `com.mangashelf.reader`、版本 `1.6.9` / versionCode `31`、minSdk 24 / targetSdk 34，证书 SHA-256 `ec13aa98eea9a8952904a39b56a69e30aa1dcada1593cd0f4c4ead7731caa2bd`，与原 APK 同证书可覆盖安装。
+- **真机未验证**：`adb devices` 为空，后台保活、UI 多选、拖拽、进程被杀续传、通知权限拒绝、4000+ 张实际备份恢复等均需真机；逐条 P0/P1 自测步骤与已知取舍见 `测试报告-v1.6.9.md` 及 `漫画书架-v1.6.9-五项修复说明与自测清单.md`。
+
+### 五项修复补充
+
+- **完整备份导出/恢复进度与后台**：新增 `BackupTaskManager`、`BackupForegroundService`、`BackupTaskDialog`；显示百分比、进度条、条目数、当前文件、大小、耗时与状态，支持取消、重试、完成结果、分享/打开位置、通知栏进度和持久化状态；导出在私有目录写临时 ZIP、校验后原子改名再复制目标，取消/失败清理临时文件并删除未完成目标。
+- **漫画管理**：设置新增入口和 `BookManageScreen`，显示封面、书名、页数与阅读进度；手柄或长按拖动、浮起/半透明、插入指示、边缘自动滚动、保存/取消/返回确认与恢复默认二次确认；数据库 v11 新增 `Book.sortOrder`，保存时事务写入连续唯一顺序，手动顺序在列表与翻页两种模式生效且不被自动排序覆盖；导入/删除并发时按全量当前 ID 合并去重并追加新书。
+- **CBZ/ZIP 分组导入**：新增 `ArchiveGrouping` 与 `ArchiveGroupPreviewDialog`；文件夹优先、根目录前缀命名分组、不可靠时回退单本；忽略 `__MACOSX/`、`.DS_Store`、`Thumbs.db`、隐藏/非图片文件；自然排序、分组预览支持重命名/合并/拆分/不导入，复用分批与后台导入并支持取消和进度。
+- **备份 ZLIB 修复**：旧导出直接写目标且无校验，恢复用无预检的 `ZipInputStream`，被截断的 deflate 条目会抛 `Unexpected end of ZLIB input stream`。新格式写 `backup-manifest.json`（清单版本 2、条目数、总大小、整体 SHA-256，兼容旧 `backup.json`）；恢复使用 `ZipFile` 逐条流式解压并预检完整性，损坏条目跳过并汇总，ZIP/EOF/ZLIB 异常转为中文提示；暂存目录 + Room 事务提交，异常/启动清理 staging 安全回滚，不留半恢复数据。
+- **稳定性**：启动清理与备份恢复状态兜底、前台服务启动失败/通知权限拒绝不崩溃、Zip/流句柄均用 `use` 关闭、循环内响应取消、流式读写不整包加载；所有新增异常路径给中文 UI 提示。仍存在未真机验证项，详见说明文档。
+- **验证**：`:app:assembleDebug` 与 `:app:assembleRelease` 均 `BUILD SUCCESSFUL`；`ArchiveGroupingTest` 6 项通过；未在真机/模拟器实测运行时验收项（4000+ 张恢复、5000+ 场景、3 分钟后台、500 本拖拽等）。
+
 ## v1.6.7 — 2026-12-22
 
 > 仅改书架排序、书架展示模式、书架浏览位置、相关设置读取的异常兜底与版本号。未新增依赖，未改数据库版本、阅读器、导入导出、备份、壁纸等模块。versionCode 29。

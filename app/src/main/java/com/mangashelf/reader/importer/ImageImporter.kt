@@ -29,28 +29,21 @@ object ImageImporter {
             FileNames.displayName(context, uri)?.lowercase(Locale.ROOT).orEmpty()
         }
 
-        val out = ArrayList<PageSource>(ordered.size)
-        ordered.forEachIndexed { index, uri ->
-            val bitmap = runCatching { ImageCodec.load(context, uri) }.getOrNull()
-            if (bitmap != null) {
-                val relPath = PageFileNaming.of(out.size)
-                try {
-                    ImageCodec.write(bitmap, File(destDir, relPath))
-                    val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
-                    out.add(
-                        PageSource(
-                            relPath = relPath,
-                            originName = FileNames.displayName(context, uri).orEmpty(),
-                            sizeBytes = runCatching { doc?.length() }.getOrNull() ?: 0L,
-                            modifiedAt = runCatching { doc?.lastModified() }.getOrNull() ?: 0L
-                        )
-                    )
-                } finally {
-                    bitmap.recycle()
-                }
+        // 与整文件夹导入共用 2 路有界并发，页序和失败跳过规则与旧串行实现一致。
+        return@withContext PageRenderQueue.render(ordered.size, destDir, onProgress) { index, target ->
+            val uri = ordered[index]
+            val bitmap = ImageCodec.load(context, uri) ?: return@render null
+            try {
+                ImageCodec.write(bitmap, target)
+                val doc = runCatching { DocumentFile.fromSingleUri(context, uri) }.getOrNull()
+                RenderedPage(
+                    originName = FileNames.displayName(context, uri).orEmpty(),
+                    sizeBytes = runCatching { doc?.length() }.getOrNull() ?: 0L,
+                    modifiedAt = runCatching { doc?.lastModified() }.getOrNull() ?: 0L
+                )
+            } finally {
+                bitmap.recycle()
             }
-            onProgress(index + 1, ordered.size)
         }
-        out
     }
 }

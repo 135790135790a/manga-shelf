@@ -128,8 +128,11 @@ if ($targetSdk -ne $expTarget) { $problems.Add("targetSdk 是 $targetSdk，期�
 # 另外三条是 1.5.1 起为「导入不被打断」加的前台服务权限：
 # FOREGROUND_SERVICE / FOREGROUND_SERVICE_DATA_SYNC 是启动前台服务的准入，
 # POST_NOTIFICATIONS 只为了让导入进度通知能被看见——都不是存储权限。
-# 最后两条是 1.5.2 起为「保存到相册」加的：只对 Android 9 及以下生效
+# 后面两条是 1.5.2 起为「保存到相册」加的：只对 Android 9 及以下生效
 # （maxSdkVersion=28），Android 10+ 走 MediaStore 不需要任何权限。
+# SET_WALLPAPER 是既有的「设为壁纸」功能所需（旧白名单漏列，导致 v1.6.5 起误报）。
+# WAKE_LOCK 是 v1.6.9 为息屏后继续导入加的普通权限：只在本 App 的导入前台服务
+# 存活期间持有带超时的 PARTIAL_WAKE_LOCK，导入暂停/结束/进程销毁时释放。
 $permWhitelist = @(
     "$pkg.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION",
     'android.permission.FOREGROUND_SERVICE',
@@ -137,7 +140,9 @@ $permWhitelist = @(
     'android.permission.POST_NOTIFICATIONS',
     'android.permission.WRITE_EXTERNAL_STORAGE',
     'android.permission.READ_EXTERNAL_STORAGE',
-  'android.permission.READ_MEDIA_IMAGES'
+    'android.permission.READ_MEDIA_IMAGES',
+    'android.permission.SET_WALLPAPER',
+    'android.permission.WAKE_LOCK'
 )
 # 注意：带 maxSdkVersion 的权限在 badging 里是
 #   uses-permission: name='...' maxSdkVersion='28'

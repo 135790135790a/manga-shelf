@@ -45,4 +45,10 @@ interface BookDao {
     /** v1.5.5 编辑信息：作者与标签，供书架搜索命中 */
     @Query("UPDATE books SET author = :author, tags = :tags WHERE id = :id")
     suspend fun updateMeta(id: Long, author: String, tags: String)
+
+    @Query("UPDATE books SET sortOrder = :orderIndex WHERE id = :id")
+    suspend fun updateSortOrder(id: Long, orderIndex: Int?)
+
+    @Query("UPDATE books SET sortOrder = NULL")
+    suspend fun clearSortOrders()
 }

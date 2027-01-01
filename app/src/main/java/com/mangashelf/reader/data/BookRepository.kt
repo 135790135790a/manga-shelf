@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import androidx.room.withTransaction
 import java.io.File
 
 class BookRepository(
@@ -16,7 +17,8 @@ class BookRepository(
     private val pageDao: PageDao,
     private val taskDao: ImportTaskDao,
     private val batchDao: ImportBatchDao,
-    val storage: ComicStorage
+    val storage: ComicStorage,
+    private val db: AppDatabase? = null
 ) {
 
     /** v1.6.4：图片工作栏也进备份。可为 null（老调用点/单元测试不传）。 */
@@ -71,6 +73,30 @@ class BookRepository(
     fun observeBook(id: Long): Flow<Book?> = dao.observeOne(id).catch { emit(null) }
 
     suspend fun insert(book: Book): Long = dao.insert(book)
+
+    /**
+     * 保存「漫画管理」的完整顺序。先按当前书架顺序快照列出，编辑期间新导入/删除的书：
+     * 已保存的 ID 按用户顺序排前；已删除的忽略；新增的保持原相对顺序接在末尾，绝不丢书/重复。
+     */
+    suspend fun applyManualOrder(orderedIds: List<Long>): Int = withContext(Dispatchers.IO) {
+        val book: suspend () -> List<Long> = {
+            val current = dao.allBooks()
+            val byId = current.associateBy { it.id }
+            val seen = HashSet<Long>()
+            val ordered = ArrayList<Long>(current.size)
+            for (id in orderedIds) if (byId.containsKey(id) && seen.add(id)) ordered += id
+            for (b in current) if (seen.add(b.id)) ordered += b.id
+            ordered
+        }
+        val write: suspend () -> Int = {
+            val ordered = book()
+            ordered.forEachIndexed { index, id -> dao.updateSortOrder(id, index) }
+            ordered.size
+        }
+        if (db != null) db.withTransaction { write() } else write()
+    }
+
+    suspend fun clearManualOrder() = withContext(Dispatchers.IO) { dao.clearSortOrders() }
 
     /**
      * 插入一本书并同时写入页序表。

@@ -79,6 +79,7 @@ fun SettingsScreen(
     onOpenQueue: () -> Unit,
     onOpenHistory: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenManage: () -> Unit,
 ) {
     val context = LocalContext.current
 
@@ -311,6 +312,7 @@ fun SettingsScreen(
 
             // ---------- 数据与备份 ----------
             item { GroupHeader("数据与备份") }
+            item { SettingsRow("漫画管理", "拖动调整书架顺序，同时作用于列表与翻页模式") { onOpenManage() } }
             item {
                 SettingsRow("立即备份数据库", if (lastBackup.isEmpty()) "还没有备份" else "最近：$lastBackup") {
                     onBackupNow()
@@ -371,6 +373,11 @@ fun SettingsScreen(
             // ---------- 关于 ----------
             item { GroupHeader("关于") }
             item { SettingsRow("版本", "v$versionName（versionCode 22）") {} }
+            item {
+                SettingsRow("版本更新记录", "查看本机各版本首次运行的记录与更新内容") {
+                    dialog = SettingsDialog.VERSION_HISTORY
+                }
+            }
             item { SettingsRow("数据库", "Room v9 · 无云端同步 · 不联网") {} }
             // v1.6.3：常驻诊断入口。无 adb 设备时靠它把「为什么不动」的证据取出来
             item {
@@ -491,6 +498,10 @@ fun SettingsScreen(
             dialog = SettingsDialog.NONE
         }
 
+        SettingsDialog.VERSION_HISTORY -> VersionHistoryDialog(
+            onDismiss = { dialog = SettingsDialog.NONE }
+        )
+
         SettingsDialog.NONE -> Unit
     }
 
@@ -551,7 +562,8 @@ fun SettingsScreen(
 
 /** 设置页内部用到的对话框枚举 */
 private enum class SettingsDialog {
-    NONE, THEME, LAYOUT, COVER, DISPLAY_MODE, SPLASH, SENSITIVITY, IMPORT_FOLDER, IMPORT_IMAGE, EYE_HOME, EYE_READER
+    NONE, THEME, LAYOUT, COVER, DISPLAY_MODE, SPLASH, SENSITIVITY, IMPORT_FOLDER, IMPORT_IMAGE, EYE_HOME, EYE_READER,
+    VERSION_HISTORY
 }
 
 /** 因为 AutoBackup 的 list() 在 data 包，这里包一层只是为了「最近一次备份」的展示。 */

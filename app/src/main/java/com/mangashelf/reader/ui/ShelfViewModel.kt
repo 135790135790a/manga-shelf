@@ -24,6 +24,7 @@ import com.mangashelf.reader.data.ImportTask
 import com.mangashelf.reader.data.PageSortMode
 import com.mangashelf.reader.data.PageSource
 import com.mangashelf.reader.importer.ArchiveImporter
+import com.mangashelf.reader.importer.ArchiveGroup
 import com.mangashelf.reader.importer.FileNames
 import com.mangashelf.reader.importer.FolderImporter
 import com.mangashelf.reader.importer.ImageImporter
@@ -51,6 +52,7 @@ import java.util.Date
 import java.util.Locale
 
 private const val KEY_ORDER = "order"
+private const val KEY_MANUAL_ORDER = "manual_order"
 private const val KEY_SCROLL_ANCHOR = "shelf_scroll_anchor"
 private const val KEY_PAGED_PAGE = "shelf_paged_page"
 
@@ -135,7 +137,7 @@ data class BatchResult(val done: Int, val failed: Int, val skipped: Int)
 
 /** 上次进程被杀时没导完的一批 */
 data class InterruptedBatch(
-    val batchId: String,
+    val batchIds: List<String>,
     val count: Int,
     val titles: List<String>
 )
@@ -247,16 +249,40 @@ class ShelfViewModel(
     private val rawBooks: StateFlow<List<Book>> = repo.observeBooks()
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
-    val books: StateFlow<List<Book>> = combine(
+    /** 全部书（不经搜索过滤），漫画管理页按书架顺序编辑时要用。 */
+    val allBooks: StateFlow<List<Book>> = rawBooks
+
+    /**
+     * v11：手动排序开关。保存过「漫画管理」的新顺序后为 true，优先于固定快照与各种自动排序；
+     * 用户主动切换排序/固定开关或点「恢复默认排序」时关闭。
+     */
+    private val _manualOrder = MutableStateFlow(
+        runCatching { prefs.getBoolean(KEY_MANUAL_ORDER, false) }.getOrDefault(false)
+    )
+    val manualOrder: StateFlow<Boolean> = _manualOrder.asStateFlow()
+
+    /** 未按搜索词过滤的书架顺序（供管理页初始化展示，与书架实际顺序一致）。 */
+    val shelfOrderedBooks: StateFlow<List<Book>> = combine(
         rawBooks,
         _order,
         _pinOrder,
         _pinnedIds,
-        query
-    ) { list, order, pinned, pinnedIds, keyword ->
+        _manualOrder
+    ) { list, order, pinned, pinnedIds, manual ->
+        if (manual) {
+            return@combine list.sortedWith(
+                compareBy<Book> { it.sortOrder ?: Int.MAX_VALUE }.thenByDescending { it.createdAt }
+            )
+        }
         // 固定开启时按快照排序：阅读进度/最后阅读时间怎么变都不会挪动书的位置。
         // 关闭后走原来的 apply（RECENT 按 lastReadAt 置顶），其余排序键相同也用 ID 兜底。
-        val sorted = if (pinned) order.applyPinned(list, pinnedIds).books else order.apply(list)
+        if (pinned) order.applyPinned(list, pinnedIds).books else order.apply(list)
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    val books: StateFlow<List<Book>> = combine(
+        shelfOrderedBooks,
+        query
+    ) { sorted, keyword ->
         val key = keyword.trim()
         if (key.isEmpty()) {
             sorted
@@ -484,6 +510,7 @@ class ShelfViewModel(
      * 结果立刻存盘，重进 App、杀进程都不会丢。
      */
     fun setSort(sort: ShelfSort) {
+        clearManualOrderFlag()
         val current = _order.value
         val next = if (current.sort == sort) {
             current.copy(asc = !current.asc)
@@ -510,6 +537,7 @@ class ShelfViewModel(
      */
     fun setPinOrder(enabled: Boolean) {
         if (_pinOrder.value == enabled) return
+        clearManualOrderFlag()
         if (enabled) {
             val captured = _order.value.apply(rawBooks.value).map { it.id }
             _pinnedIds.value = captured
@@ -517,6 +545,35 @@ class ShelfViewModel(
         }
         _pinOrder.value = enabled
         ShelfPinPrefs.saveEnabled(context, enabled)
+    }
+
+    /** 保存漫画管理页的顺序（事务写入，保存成功后书架立即按新顺序展示）。 */
+    suspend fun saveManualOrder(orderedIds: List<Long>): Boolean {
+        return runCatching {
+            repo.applyManualOrder(orderedIds)
+            prefs.edit().putBoolean(KEY_MANUAL_ORDER, true).commit()
+            _manualOrder.value = true
+            _pagedPage.value = 0
+            resetBrowsePosition()
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 恢复默认排序：清空手动排序字段与开关，回到原来的排序规则。 */
+    suspend fun resetManualOrder(): Boolean {
+        return runCatching {
+            repo.clearManualOrder()
+            clearManualOrderFlag()
+            _pagedPage.value = 0
+            resetBrowsePosition()
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun clearManualOrderFlag() {
+        if (!_manualOrder.value) return
+        prefs.edit().putBoolean(KEY_MANUAL_ORDER, false).apply()
+        _manualOrder.value = false
     }
 
     /**
@@ -626,6 +683,103 @@ class ShelfViewModel(
         }
     }
 
+    /**
+     * v1.7：压缩包分组预览确认后，把多个分组分别导入为多本漫画。
+     * 复用现有 ImportUiState.Batch / 前台服务 / 暂停 / 取消能力；每组独立成书，
+     * 单组失败只回滚该组目录，不影响已成功入库的书。
+     */
+    fun importArchiveGroups(uri: Uri, groups: List<ArchiveGroup>) {
+        val active = groups.filter { it.entries.isNotEmpty() }
+        if (active.isEmpty() || isBusy()) return
+        paused.value = false
+        ImportControl.paused = false
+        importJob = viewModelScope.launch {
+            val batchId = newBatchId()
+            var imported = 0
+            var failed = 0
+            var currentDir: File? = null
+            _importState.value = ImportUiState.Batch(
+                index = 0, total = active.size, title = active.first().name,
+                done = 0, totalPages = active.first().entries.size, skipped = 0, paused = false
+            )
+            ImportForegroundService.start(context, "正在导入（共 ${active.size} 本）")
+            try {
+                for ((index, group) in active.withIndex()) {
+                    awaitResume(index, active.size, 0)
+                    StorageGuard.check(context, StorageGuard.forUnknown())?.let { message ->
+                        _importState.value = ImportUiState.Failed(
+                            message + "\n\n已导入 $imported 本，剩下的没有继续。"
+                        )
+                        return@launch
+                    }
+                    val folder = repo.storage.newFolder()
+                    val dir = repo.storage.dirOf(folder)
+                    currentDir = dir
+                    try {
+                        val pages = withContext(Dispatchers.IO) {
+                            ArchiveImporter.importEntries(context, uri, dir, group.entries) { done, total ->
+                                _importState.value = ImportUiState.Batch(
+                                    index = index + 1,
+                                    total = active.size,
+                                    title = group.name,
+                                    done = done,
+                                    totalPages = total,
+                                    skipped = 0,
+                                    paused = paused.value
+                                )
+                                ImportForegroundService.update(
+                                    "正在导入《${group.name}》 $done/$total",
+                                    progress = done,
+                                    total = total
+                                )
+                            }
+                        }
+                        if (pages.isEmpty()) throw IllegalStateException("没有读到任何页面，请确认图片是否损坏")
+                        val book = Book(
+                            title = group.name,
+                            folder = folder,
+                            pageCount = pages.size,
+                            sourceKey = documentIdOf(uri)?.let { "$it#${group.key}" },
+                            sourceTreeUri = uri.toString(),
+                            sourceType = "CBZ"
+                        )
+                        repo.insertBook(book, pages)
+                        currentDir = null
+                        imported++
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        withContext(NonCancellable + Dispatchers.IO) { dir.deleteRecursively() }
+                        currentDir = null
+                        failed++
+                    }
+                }
+                _importState.value = ImportUiState.Finished(
+                    imported = imported, skipped = 0, failed = failed,
+                    cancelled = false, batchId = batchId
+                )
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    currentDir?.let { dir -> runCatching { dir.deleteRecursively() } }
+                }
+                _importState.value = ImportUiState.Finished(
+                    imported = imported, skipped = 0, failed = failed,
+                    cancelled = true, batchId = batchId
+                )
+                throw ce
+            } catch (t: Throwable) {
+                withContext(NonCancellable) {
+                    currentDir?.let { dir -> runCatching { dir.deleteRecursively() } }
+                }
+                _importState.value = ImportUiState.Failed(t.message ?: "压缩包导入失败")
+            } finally {
+                paused.value = false
+                ImportControl.paused = false
+                ImportForegroundService.stop(context)
+            }
+        }
+    }
+
     /** 整个文件夹 = 一本书（递归子目录，排序规则可在导入前临时指定） */
     fun importFolder(
         treeUri: Uri,
@@ -662,6 +816,8 @@ class ShelfViewModel(
      */
     fun importBatch(parentTreeUri: Uri) {
         if (isBusy()) return
+        paused.value = false
+        ImportControl.paused = false
         importJob = viewModelScope.launch {
             val children = withContext(Dispatchers.IO) {
                 FolderImporter.listChildFolders(context, parentTreeUri)
@@ -719,6 +875,8 @@ class ShelfViewModel(
     fun importFolders(uris: List<Uri>) {
         if (isBusy()) return
         if (uris.isEmpty()) return
+        paused.value = false
+        ImportControl.paused = false
         _batchRows.value = emptyList()
         importJob = viewModelScope.launch {
             val specs = ArrayList<BatchSpec>()
@@ -757,6 +915,8 @@ class ShelfViewModel(
     fun importDocs(rootTreeUri: Uri, docs: List<Pair<String, String>>) {
         if (isBusy()) return
         if (docs.isEmpty()) return
+        paused.value = false
+        ImportControl.paused = false
         _batchRows.value = emptyList()
         importJob = viewModelScope.launch {
             val specs = docs.map { (docId, name) ->
@@ -776,10 +936,12 @@ class ShelfViewModel(
     }
 
     /** 顺序跑完整个批次队列；每批结束回写终态，批次之间互不影响 */
-    private suspend fun runBatches(specs: List<BatchSpec>) {        var importedTotal = 0
+    private suspend fun runBatches(specs: List<BatchSpec>) {
+        var importedTotal = 0
         var failedTotal = 0
         var skippedTotal = 0
-        for (spec in specs) {
+        try {
+            for (spec in specs) {
             val row = _batchRows.value.firstOrNull { it.batchId == spec.batchId } ?: continue
             // 用户在这批开始前就点了「跳过」
             if (row.status == ImportBatch.CANCELLED) continue
@@ -870,14 +1032,21 @@ class ShelfViewModel(
                 markBatchCancelled(spec.batchId)
                 throw ce
             }
+            }
+            _importState.value = ImportUiState.Finished(
+                imported = importedTotal,
+                skipped = skippedTotal,
+                failed = failedTotal,
+                cancelled = false
+            )
+            refreshHistory()
+        } finally {
+            // keepService=true 的批次返回时不停服务；统一在这里收尾。
+            // 原来的路径在正常结束/取消时都不会 stop，通知和唤醒锁会一直留着。
+            paused.value = false
+            ImportControl.paused = false
+            ImportForegroundService.stop(context)
         }
-        _importState.value = ImportUiState.Finished(
-            imported = importedTotal,
-            skipped = skippedTotal,
-            failed = failedTotal,
-            cancelled = false
-        )
-        refreshHistory()
     }
 
     private fun updateRow(batchId: String, block: (BatchRow) -> BatchRow) {
@@ -909,44 +1078,61 @@ class ShelfViewModel(
      */
     fun retryBatchRow(row: BatchRow) {
         if (isBusy()) return
+        paused.value = false
+        ImportControl.paused = false
         importJob = viewModelScope.launch {
+            val latestRow = _batchRows.value.firstOrNull { it.batchId == row.batchId } ?: row
             val tasks = runCatching { repo.tasksOfBatch(row.batchId) }.getOrDefault(emptyList())
                 .filter { it.status == ImportTask.FAILED || it.status == ImportTask.PENDING }
             if (tasks.isEmpty()) {
                 _message.value = "这一批没有可重试的书"
                 return@launch
             }
+            // 重试只跑失败/待办的那几本，计数要累加到原批次上，不能把已成功的数量覆盖掉。
+            val retryingFailed = tasks.count { it.status == ImportTask.FAILED }
+            val baseDone = latestRow.doneBooks.coerceAtLeast(0)
+            val baseSkipped = latestRow.skippedBooks.coerceAtLeast(0)
+            val baseFailed = (latestRow.failedBooks - retryingFailed).coerceAtLeast(0)
             runCatching { repo.resetFailed(row.batchId) }
-            updateRow(row.batchId) { it.copy(status = ImportBatch.RUNNING) }
+            updateRow(row.batchId) {
+                it.copy(
+                    status = ImportBatch.RUNNING,
+                    doneBooks = baseDone,
+                    skippedBooks = baseSkipped,
+                    failedBooks = baseFailed
+                )
+            }
             runCatching { repo.batchStatus(row.batchId, ImportBatch.RUNNING) }
             val startedAt = System.currentTimeMillis()
             val result = runBatch(
                 batchId = row.batchId,
-                items = tasks.map {
-                    QueueItem(
-                        taskId = it.id,
-                        title = it.title,
-                        uri = it.sourceTreeUri?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() },
-                        key = it.sourceKey
+                items = tasks.map { it.toRetryItem() }
+            ) { r ->
+                updateRow(row.batchId) {
+                    it.copy(
+                        doneBooks = baseDone + r.done,
+                        failedBooks = baseFailed + r.failed,
+                        skippedBooks = baseSkipped + r.skipped
                     )
                 }
-            ) { r ->
-                updateRow(row.batchId) { it.copy(doneBooks = r.done, failedBooks = r.failed) }
             }
+            val totalDone = baseDone + result.done
+            val totalFailed = baseFailed + result.failed
+            val totalSkipped = baseSkipped + result.skipped
             updateRow(row.batchId) {
                 it.copy(
-                    doneBooks = result.done,
-                    failedBooks = result.failed,
-                    skippedBooks = result.skipped,
-                    status = ImportStatusMachine.terminalOf(result.done, result.failed, result.skipped)
+                    doneBooks = totalDone,
+                    failedBooks = totalFailed,
+                    skippedBooks = totalSkipped,
+                    status = ImportStatusMachine.terminalOf(totalDone, totalFailed, totalSkipped)
                 )
             }
             runCatching {
                 repo.finishBatch(
                     batchId = row.batchId,
-                    done = result.done,
-                    failed = result.failed,
-                    skipped = result.skipped,
+                    done = totalDone,
+                    failed = totalFailed,
+                    skipped = totalSkipped,
                     totalPages = 0,
                     donePages = 0,
                     sizeBytes = 0L,
@@ -954,6 +1140,13 @@ class ShelfViewModel(
                     failReason = null
                 )
             }
+            _importState.value = ImportUiState.Finished(
+                imported = totalDone,
+                skipped = totalSkipped,
+                failed = totalFailed,
+                cancelled = false,
+                batchId = row.batchId
+            )
             refreshHistory()
         }
     }
@@ -1091,30 +1284,56 @@ class ShelfViewModel(
 
     /** 重试上次被中断的一批 */
     fun retryInterrupted() {
-        val info = _interrupted.value ?: return
+        if (_interrupted.value == null) return
         if (isBusy()) return
         _interrupted.value = null
+        paused.value = false
+        ImportControl.paused = false
         importJob = viewModelScope.launch {
-            val tasks = runCatching { repo.tasksOfBatch(info.batchId) }.getOrDefault(emptyList())
-                .filter {
-                    it.status == ImportTask.FAILED ||
-                        it.status == ImportTask.PENDING ||
-                        it.status == ImportTask.RUNNING
-                }
-            if (tasks.isEmpty()) return@launch
-
-            runCatching { repo.resetFailed(info.batchId) }
-            runBatch(
-                info.batchId,
-                tasks.map {
-                    QueueItem(
-                        taskId = it.id,
-                        title = it.title,
-                        uri = it.sourceTreeUri?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() },
-                        key = it.sourceKey
+            // 进程可能死过多次，未完成的任务不一定只在第一条提示的批次里：全部按批恢复。
+            val tasks = runCatching { repo.unfinishedTasks() }.getOrDefault(emptyList())
+            val groups = tasks.groupBy { it.batchId }
+            if (groups.isEmpty()) return@launch
+            var totalDone = 0
+            var totalFailed = 0
+            var totalSkipped = 0
+            try {
+                for ((batchId, unfinished) in groups) {
+                    val prior = runCatching { repo.batchOf(batchId) }.getOrNull()
+                    runCatching { repo.resetFailed(batchId) }
+                    val result = runBatch(
+                        batchId = batchId,
+                        items = unfinished.map { it.toRetryItem() },
+                        keepService = true
                     )
+                    totalDone += result.done
+                    totalFailed += result.failed
+                    totalSkipped += result.skipped
+                    if (prior != null) {
+                        runCatching {
+                            repo.finishBatch(
+                                batchId = batchId,
+                                done = prior.doneBooks + result.done,
+                                failed = prior.failedBooks + result.failed,
+                                skipped = prior.skippedBooks + result.skipped,
+                                totalPages = prior.totalPages,
+                                donePages = prior.donePages,
+                                sizeBytes = prior.sizeBytes,
+                                elapsedMs = prior.elapsedMs,
+                                failReason = null
+                            )
+                        }
+                    }
                 }
-            )
+                _importState.value = ImportUiState.Finished(
+                    imported = totalDone,
+                    skipped = totalSkipped,
+                    failed = totalFailed,
+                    cancelled = false
+                )
+            } finally {
+                ImportForegroundService.stop(context)
+            }
         }
     }
 
@@ -1123,25 +1342,57 @@ class ShelfViewModel(
         val info = _interrupted.value ?: return
         _interrupted.value = null
         viewModelScope.launch {
-            runCatching { repo.failUnfinished(info.batchId, "用户跳过了上次未完成的导入") }
+            for (batchId in info.batchIds) {
+                runCatching { repo.failUnfinished(batchId, "用户跳过了上次未完成的导入") }
+            }
         }
     }
 
     /** 收尾弹窗里点「重试失败项」 */
     fun retryFailedOf(state: ImportUiState.Finished) {
         val batchId = state.batchId ?: return
+        if (isBusy()) return
+        paused.value = false
+        ImportControl.paused = false
         _importState.value = ImportUiState.Idle
-        viewModelScope.launch {
+        // 必须挂到 importJob 上：否则 isBusy() 看不到重试仍在跑，连点会并发启动第二轮导入。
+        importJob = viewModelScope.launch {
             val tasks = runCatching { repo.tasksOfBatch(batchId) }.getOrDefault(emptyList())
                 .filter { it.status == ImportTask.FAILED || it.status == ImportTask.PENDING }
             if (tasks.isEmpty()) return@launch
+            val retryingFailed = tasks.count { it.status == ImportTask.FAILED }
+            val baseDone = state.imported
+            val baseSkipped = state.skipped
+            val baseFailed = (state.failed - retryingFailed).coerceAtLeast(0)
             runCatching { repo.resetFailed(batchId) }
-            runBatch(
-                batchId,
-                tasks.map {
-                    QueueItem(it.id, it.title, it.sourceTreeUri?.let { raw -> Uri.parse(raw) }, it.sourceKey)
-                }
+            val result = runBatch(
+                batchId = batchId,
+                items = tasks.map { it.toRetryItem() }
             )
+            val totalDone = baseDone + result.done
+            val totalFailed = baseFailed + result.failed
+            val totalSkipped = baseSkipped + result.skipped
+            runCatching {
+                repo.finishBatch(
+                    batchId = batchId,
+                    done = totalDone,
+                    failed = totalFailed,
+                    skipped = totalSkipped,
+                    totalPages = 0,
+                    donePages = 0,
+                    sizeBytes = 0L,
+                    elapsedMs = 0L,
+                    failReason = null
+                )
+            }
+            _importState.value = ImportUiState.Finished(
+                imported = totalDone,
+                skipped = totalSkipped,
+                failed = totalFailed,
+                cancelled = false,
+                batchId = batchId
+            )
+            refreshHistory()
         }
     }
 
@@ -1164,6 +1415,10 @@ class ShelfViewModel(
     }
 
     fun cancelImport() {
+        if (importJob?.isActive != true) return
+        // 先清暂停标记再取消：否则下一轮 runBatch 会继承旧的 ImportControl.paused 状态。
+        ImportControl.paused = false
+        paused.value = false
         importJob?.cancel()
     }
 
@@ -1219,7 +1474,7 @@ class ShelfViewModel(
         var skipped = 0
         var failed = 0
         var currentDir: File? = null
-        paused.value = false
+        var activeTaskId = -1L
         ImportForegroundService.start(context, "正在导入（共 ${items.size} 本）")
 
         try {
@@ -1262,7 +1517,10 @@ class ShelfViewModel(
                     continue
                 }
 
-                if (item.taskId > 0) repo.taskStatus(item.taskId, ImportTask.RUNNING)
+                if (item.taskId > 0) {
+                    repo.taskStatus(item.taskId, ImportTask.RUNNING)
+                    activeTaskId = item.taskId
+                }
 
                 val folder = repo.storage.newFolder()
                 val dir = repo.storage.dirOf(folder)
@@ -1280,7 +1538,11 @@ class ShelfViewModel(
                                 skipped = skipped,
                                 paused = paused.value
                             )
-                            ImportForegroundService.update("正在导入《${item.title}》 $done/$total")
+                            ImportForegroundService.update(
+                                "正在导入《${item.title}》 $done/$total",
+                                progress = done,
+                                total = total
+                            )
                         }
                         if (item.deep) {
                             // 文件页深进多层选的目录：docId 不是父树的直接子项，只能走 resolver
@@ -1298,6 +1560,7 @@ class ShelfViewModel(
                     if (item.taskId > 0) {
                         repo.taskStatus(item.taskId, ImportTask.FAILED, t.message ?: "导入失败")
                     }
+                    activeTaskId = -1L
                     continue
                 }
 
@@ -1308,6 +1571,7 @@ class ShelfViewModel(
                     if (item.taskId > 0) {
                         repo.taskStatus(item.taskId, ImportTask.FAILED, "没有读到任何页面")
                     }
+                    activeTaskId = -1L
                     continue
                 }
 
@@ -1338,6 +1602,7 @@ class ShelfViewModel(
                         repo.taskStatus(item.taskId, ImportTask.FAILED, t.message ?: "写入书架失败")
                     }
                 }
+                activeTaskId = -1L
             }
 
             runCatching { repo.cancelPending(batchId) }
@@ -1351,10 +1616,16 @@ class ShelfViewModel(
                 )
             }
         } catch (ce: CancellationException) {
-            currentDir?.let { dir ->
-                withContext(NonCancellable + Dispatchers.IO) { dir.deleteRecursively() }
+            // 取消后的数据库写入必须放进 NonCancellable，否则协程已是取消状态，
+            // 后面的 suspend 调用会立刻再次抛 CancellationException，清理根本落不了库。
+            withContext(NonCancellable) {
+                currentDir?.let { dir -> runCatching { dir.deleteRecursively() } }
+                runCatching { repo.cancelPending(batchId) }
+                if (activeTaskId > 0) {
+                    runCatching { repo.taskStatus(activeTaskId, ImportTask.CANCELLED, "用户取消") }
+                }
             }
-            runCatching { repo.cancelPending(batchId) }
+            currentDir = null
             _importState.value = ImportUiState.Finished(
                 imported = imported,
                 skipped = skipped,
@@ -1369,9 +1640,12 @@ class ShelfViewModel(
                 _importState.value = ImportUiState.Failed(t.message ?: "批量导入失败")
             }
         } finally {
-            paused.value = false
             // 多批次连续导入时服务由外层统一管，这里不能停，否则第二本开始前前台服务就没了
-            if (!keepService) ImportForegroundService.stop(context)
+            if (!keepService) {
+                paused.value = false
+                ImportControl.paused = false
+                ImportForegroundService.stop(context)
+            }
         }
         return BatchResult(imported, failed, skipped)
     }
@@ -1460,7 +1734,10 @@ class ShelfViewModel(
         work: suspend (File, (Int, Int) -> Unit) -> List<PageSource>
     ) {
         if (isBusy()) return
+        paused.value = false
+        ImportControl.paused = false
         importJob = viewModelScope.launch {
+            try {
             _importState.value = ImportUiState.Running(title, 0, 0)
 
             // 空间预检：数量能提前知道就精确估，不知道就按固定门槛兜底。
@@ -1500,6 +1777,7 @@ class ShelfViewModel(
 
             val folder = repo.storage.newFolder()
             val dir = repo.storage.dirOf(folder)
+            var created = false
             try {
                 // v1.5.5 页级进度：PDF 逐页渲染，1000 页要十几分钟。
                 // 回调每页都会来，但 UI/通知/数据库没必要每页都刷一遍——
@@ -1514,7 +1792,11 @@ class ShelfViewModel(
                             lastEmit = now
                             lastDone = done
                             _importState.value = ImportUiState.Running(title, done, total)
-                            ImportForegroundService.update("正在渲染《$title》 第 $done / $total 页")
+                            ImportForegroundService.update(
+                                "正在渲染《$title》 第 $done / $total 页",
+                                progress = done,
+                                total = total
+                            )
                             if (taskId > 0) {
                                 // 回调不是 suspend，落库丢到 IO 协程里；已经节流到每 5 页/300ms，不会堆任务
                                 val totalNow = total
@@ -1539,6 +1821,7 @@ class ShelfViewModel(
                     sourceType = sourceType
                 )
                 val bookId = repo.insertBook(book, pages)
+                created = true
                 // 按导入时选定的规则重排页序（FIXED = 保持文件名顺序，不重排）。
                 // 重排失败不算导入失败：页已经落盘入库，用户之后还能在「页序」里再改一次。
                 if (sortMode != PageSortMode.FIXED) {
@@ -1548,6 +1831,27 @@ class ShelfViewModel(
                 }
                 if (taskId > 0) repo.taskStatus(taskId, ImportTask.DONE)
                 _importState.value = ImportUiState.Idle
+            } catch (ce: CancellationException) {
+                withContext(NonCancellable) {
+                    if (!created) runCatching { dir.deleteRecursively() }
+                    if (taskId > 0) {
+                        runCatching {
+                            repo.taskStatus(
+                                taskId,
+                                if (created) ImportTask.DONE else ImportTask.CANCELLED,
+                                if (created) null else "用户取消"
+                            )
+                        }
+                    }
+                }
+                _importState.value = ImportUiState.Finished(
+                    imported = if (created) 1 else 0,
+                    skipped = 0,
+                    failed = 0,
+                    cancelled = !created,
+                    batchId = batchId
+                )
+                throw ce
             } catch (t: Throwable) {
                 withContext(NonCancellable + Dispatchers.IO) { dir.deleteRecursively() }
                 if (taskId > 0) {
@@ -1557,6 +1861,13 @@ class ShelfViewModel(
             } finally {
                 ImportForegroundService.stop(context)
             }
+            } catch (ce: CancellationException) {
+                // 取消得特别早（还在估算空间/建任务）时，清掉"进行中"状态，避免按钮永远灰掉。
+                if (_importState.value is ImportUiState.Running) {
+                    _importState.value = ImportUiState.Idle
+                }
+                throw ce
+            }
         }
     }
 
@@ -1565,14 +1876,27 @@ class ShelfViewModel(
         viewModelScope.launch {
             val tasks = runCatching { repo.unfinishedTasks() }.getOrDefault(emptyList())
             if (tasks.isEmpty()) return@launch
-            val batchId = tasks.first().batchId
             _interrupted.value = InterruptedBatch(
-                batchId = batchId,
+                batchIds = tasks.map { it.batchId }.distinct(),
                 count = tasks.size,
                 titles = tasks.take(5).map { it.title }
             )
         }
     }
+
+    /**
+     * 把一条落库的任务还原成可重试的队列项。
+     *
+     * sourceTreeUri 可能是父树（逐本导入就是），所以统一带 deep=true 走 resolver。
+     * KEY 为空的历史任务没有可靠来源，重试会按“来源已失效”失败，不会重新扫错目录。
+     */
+    private fun ImportTask.toRetryItem(): QueueItem = QueueItem(
+        taskId = id,
+        title = title,
+        uri = sourceTreeUri?.let { raw -> runCatching { Uri.parse(raw) }.getOrNull() },
+        key = sourceKey,
+        deep = true
+    )
 
     // ---------------------------------------------------------------- 导出
 

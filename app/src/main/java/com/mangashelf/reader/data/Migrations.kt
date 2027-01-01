@@ -28,6 +28,7 @@ val MIGRATION_9_10 = object : Migration(9, 10) {
         database.execSQL("ALTER TABLE `image_items` ADD COLUMN `frames` INTEGER NOT NULL DEFAULT 0")
         database.execSQL("ALTER TABLE `image_items` ADD COLUMN `durationMs` INTEGER NOT NULL DEFAULT 0")
     }
+
 }
 
 val MIGRATION_8_9 = object : Migration(8, 9) {
@@ -71,6 +72,7 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
             "CREATE INDEX IF NOT EXISTS `index_image_items_folderId_sortIndex` ON `image_items` (`folderId`, `sortIndex`)"
         )
     }
+
 }
 
 /**
@@ -369,5 +371,15 @@ val MIGRATION_1_2 = object : Migration(1, 2) {
             SELECT `bookId`, `pos`, printf('page_%03d.jpg', `pos` + 1), 0, 0 FROM `seq`
             """.trimIndent()
         )
+    }
+}
+
+/**
+ * v10 → v11：书架手动排序字段（顶层迁移常量，与其它迁移同构）。
+ * 可空，老书保持 NULL（继续走原来的排序规则）；手动保存后写 0..n-1。
+ */
+val MIGRATION_10_11 = object : Migration(10, 11) {
+    override fun migrate(database: SupportSQLiteDatabase) {
+        database.execSQL("ALTER TABLE `books` ADD COLUMN `sortOrder` INTEGER")
     }
 }

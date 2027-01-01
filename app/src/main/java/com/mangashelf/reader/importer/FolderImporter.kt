@@ -32,9 +32,6 @@ object FolderImporter {
     /** 分批导入前的预估最多扫这么多个目录条目，超出就标 truncated */
     private const val MAX_INSPECT_ENTRIES = 4000
 
-    /** 每转码这么多页让出一次 */
-    private const val YIELD_EVERY_PAGES = 24
-
     /** 每遍历这么多目录条目让出一次 */
     private const val YIELD_EVERY_ENTRIES = 128
 
@@ -224,28 +221,20 @@ object FolderImporter {
 
         val ordered = found.sortedWith(Comparator { a, b -> compareNatural(a.path, b.path) })
 
-        val out = ArrayList<PageSource>(ordered.size)
-        ordered.forEachIndexed { index, entry ->
-            // 上千页的目录，这里定期让出，取消能及时生效、进度也能滚动起来
-            if (index > 0 && index % YIELD_EVERY_PAGES == 0) yield()
-            val bitmap = runCatching { ImageCodec.load(context, entry.uri) }.getOrNull()
-            if (bitmap != null) {
-                val relPath = PageFileNaming.of(out.size)
-                try {
-                    ImageCodec.write(bitmap, File(destDir, relPath))
-                    out.add(
-                        PageSource(
-                            relPath = relPath,
-                            originName = entry.path,
-                            sizeBytes = entry.size,
-                            modifiedAt = entry.modified
-                        )
-                    )
-                } finally {
-                    bitmap.recycle()
-                }
+        // 2 路有界并发（解码/写盘在 IO 线程），最终页序仍按原始自然顺序编号。
+        val out = PageRenderQueue.render(ordered.size, destDir, onProgress) { index, target ->
+            val entry = ordered[index]
+            val bitmap = ImageCodec.load(context, entry.uri) ?: return@render null
+            try {
+                ImageCodec.write(bitmap, target)
+                RenderedPage(
+                    originName = entry.path,
+                    sizeBytes = entry.size,
+                    modifiedAt = entry.modified
+                )
+            } finally {
+                bitmap.recycle()
             }
-            onProgress(index + 1, ordered.size)
         }
         if (out.isEmpty()) throw IllegalStateException("这个文件夹里的图片都读不出来")
         return out

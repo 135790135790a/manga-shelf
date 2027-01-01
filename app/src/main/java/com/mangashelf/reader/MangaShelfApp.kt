@@ -10,11 +10,13 @@ import coil.ImageLoaderFactory
 import coil.memory.MemoryCache
 import com.mangashelf.reader.data.AppDatabase
 import com.mangashelf.reader.data.AutoBackup
+import com.mangashelf.reader.data.BackupTaskManager
 import com.mangashelf.reader.data.BookRepository
 import com.mangashelf.reader.data.ComicStorage
 import com.mangashelf.reader.data.GalleryRepository
 import com.mangashelf.reader.data.GalleryStorage
 import com.mangashelf.reader.data.StartupGuard
+import com.mangashelf.reader.data.VersionHistory
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -75,6 +77,11 @@ class MangaShelfApp : Application(), ImageLoaderFactory {
         super.onCreate()
         installCrashHandler()
         StartupGuard.onAppStart(this)
+        // v1.7：恢复/导出任务状态持久化；上次被杀留下的半截任务与临时文件在这里被识别清理。
+        // 内部只读一个 SharedPreferences，失败自行兜底，不阻塞启动。
+        BackupTaskManager.boot(this)
+        // 只读写一个轻量 SharedPreferences，失败在内部兜底；不等待数据库/后台任务。
+        VersionHistory.recordIfNeeded(this)
         // 两件事必须串行：先确认数据库可用，再决定要不要清残留目录。
         // 如果数据库损坏刚被重建，books 是空的，这时候清残留会把所有漫画目录删光。
         background.launch {
@@ -82,6 +89,12 @@ class MangaShelfApp : Application(), ImageLoaderFactory {
             // 宁可这一次不做，也不能让后台线程挂在那里吃掉进程。
             val repaired = withTimeoutOrNull(20_000) { healDatabaseIfCorrupt() } ?: false
             if (!repaired) withTimeoutOrNull(30_000) { cleanupOrphanFolders() }
+            // 恢复任务在写库前已把图片复制到正式目录；若进程在提交前被杀，这里回收无引用的画廊文件
+            runCatching {
+                withTimeoutOrNull(15_000) {
+                    if (!BackupTaskManager.isActive()) galleryRepository.cleanupOrphans()
+                }
+            }
             runCatching { withTimeoutOrNull(15_000) { repository.pruneTasks() } }
             // 每天最多一次自动备份，放在最后：前面几步都在抢救数据，不能被备份拖住。
             runCatching { withTimeoutOrNull(60_000) { AutoBackup.maybeRun(this@MangaShelfApp) } }
@@ -96,6 +109,8 @@ class MangaShelfApp : Application(), ImageLoaderFactory {
      * 失败不处理——目录删不掉不至于让 App 起不来。
      */
     private suspend fun cleanupOrphanFolders() {
+        // 恢复任务在提交前会把文件先复制到正式目录；此时清理会把正在恢复的目录当成孤儿删掉
+        if (BackupTaskManager.isActive()) return
         runCatching { repository.cleanupOrphanFolders() }
     }
 
@@ -111,7 +126,8 @@ class MangaShelfApp : Application(), ImageLoaderFactory {
             pageDao = database.pageDao(),
             taskDao = database.importTaskDao(),
             batchDao = database.importBatchDao(),
-            storage = ComicStorage(this)
+            storage = ComicStorage(this),
+            db = database
         )
         // v1.6.4：让整库备份同时覆盖图片工作栏
         repo.imageDao = database.imageDao()

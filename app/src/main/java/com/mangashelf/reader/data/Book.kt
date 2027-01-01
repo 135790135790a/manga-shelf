@@ -81,7 +81,13 @@ data class Book(
     val tags: String = "",
     /** 阅读模式：HORIZONTAL / VERTICAL / DOUBLE；旧数据默认横向 */
     @ColumnInfo(defaultValue = "HORIZONTAL")
-    val readMode: String = "HORIZONTAL"
+    val readMode: String = "HORIZONTAL",
+
+    /**
+     * v11：用户在「漫画管理」里保存的手动顺序（0 起始，连续）。
+     * null = 该书没有参与过手动排序，继续沿用原来的排序规则。
+     */
+    val sortOrder: Int? = null
 ) {
     val progressFraction: Float
         get() = if (pageCount <= 1) 0f else (lastPage.toFloat() / (pageCount - 1)).coerceIn(0f, 1f)

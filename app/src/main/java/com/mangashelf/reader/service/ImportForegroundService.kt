@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.mangashelf.reader.MainActivity
 
@@ -27,6 +29,7 @@ import com.mangashelf.reader.MainActivity
 class ImportForegroundService : Service() {
 
     companion object {
+        private const val TAG = "ImportForegroundService"
         private const val CHANNEL_ID = "import_progress"
         private const val NOTIFICATION_ID = 2001
         private const val EXTRA_TEXT = "text"
@@ -44,6 +47,10 @@ class ImportForegroundService : Service() {
         @Volatile
         private var instance: ImportForegroundService? = null
 
+        /** 只给前台导入用的部分唤醒锁，必须有超时；暂停/结束/销毁时立即释放。 */
+        private const val WAKE_LOCK_TAG = "MangaShelf:import"
+        private const val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
+
         /** 只在 Activity 前台可见时调用（Android 12+ 禁止从后台启动前台服务）。 */
         fun start(context: Context, text: String) {
             val intent = Intent(context, ImportForegroundService::class.java)
@@ -59,9 +66,18 @@ class ImportForegroundService : Service() {
             }
         }
 
-        /** 刷新通知文案 / 暂停按钮；服务没在跑就忽略（导入结束、或用户收回了通知权限） */
-        fun update(text: String, paused: Boolean = ImportControl.paused) {
-            runCatching { instance?.refresh(text, paused) }
+        /**
+         * 刷新通知文案 / 暂停按钮 / 进度；服务没在跑就忽略。
+         *
+         * progress/total 为 null 时保留上一次的进度：暂停、继续只改文案，不能把进度条清掉。
+         */
+        fun update(
+            text: String,
+            paused: Boolean = ImportControl.paused,
+            progress: Int? = null,
+            total: Int? = null
+        ) {
+            runCatching { instance?.refresh(text, paused, progress, total) }
         }
 
         fun stop(context: Context) {
@@ -71,16 +87,68 @@ class ImportForegroundService : Service() {
         }
     }
 
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var lastText: String = "正在导入漫画…"
+    private var lastPaused: Boolean = false
+    private var lastProgress: Int? = null
+    private var lastTotal: Int? = null
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        releaseWakeLock()
         if (instance === this) instance = null
         super.onDestroy()
     }
 
-    /** 把最新进度写到通知上 */
-    private fun refresh(text: String, paused: Boolean) {
-        runCatching { startForegroundCompat(buildNotification(text, paused)) }
+    /** 把最新进度写到通知上，并让 CPU 在后台导入期间保持唤醒（暂停时释放）。 */
+    private fun refresh(text: String, paused: Boolean, progress: Int?, total: Int?) {
+        lastText = text
+        lastPaused = paused
+        if (total != null && total > 0) {
+            lastTotal = total
+            lastProgress = (progress ?: 0).coerceIn(0, total)
+        } else if (progress == null && total == null) {
+            // 只改文案（应用暂停/继续按钮）：进度信息保持不变。
+        } else {
+            lastProgress = null
+            lastTotal = null
+        }
+        if (startForegroundCompat(currentNotification())) {
+            syncWakeLock(paused)
+        } else {
+            // 服务已经不能合法地当前台服务（权限被收回/系统限制等）时，
+            // 既不能持唤醒锁，也不能留着一个假的实例；导入本身继续，只是失去后台保命。
+            releaseWakeLock()
+            if (instance === this) instance = null
+            runCatching { stopSelf() }
+        }
+    }
+
+    private fun currentNotification(): Notification =
+        buildNotification(lastText, lastPaused, lastProgress, lastTotal)
+
+    private fun syncWakeLock(paused: Boolean) {
+        if (paused) releaseWakeLock() else acquireWakeLock()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        runCatching {
+            val manager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val lock = manager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+            lock.setReferenceCounted(false)
+            // 有超时，避免任何异常路径下永久占着 CPU 唤醒锁。
+            lock.acquire(WAKE_LOCK_TIMEOUT_MS)
+            wakeLock = lock
+        }.onFailure { Log.w(TAG, "无法获取导入唤醒锁", it) }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        wakeLock = null
+        runCatching { if (lock.isHeld) lock.release() }
+            .onFailure { Log.w(TAG, "释放导入唤醒锁失败", it) }
     }
 
     private fun startForegroundCompat(notification: Notification): Boolean = runCatching {
@@ -100,26 +168,36 @@ class ImportForegroundService : Service() {
         // 通知栏按钮点进来时 intent 里只有 action，没有文字 —— 这种请求不该重建通知
         when (intent?.action) {
             ACTION_PAUSE -> {
-                ImportControl.onPause?.invoke()
+                runCatching { ImportControl.onPause?.invoke() }
+                    .onFailure { Log.w(TAG, "暂停导入回调失败", it) }
+                releaseWakeLock()
                 return START_NOT_STICKY
             }
             ACTION_RESUME -> {
-                ImportControl.onResume?.invoke()
+                runCatching { ImportControl.onResume?.invoke() }
+                    .onFailure { Log.w(TAG, "继续导入回调失败", it) }
                 return START_NOT_STICKY
             }
         }
 
         val text = intent?.getStringExtra(EXTRA_TEXT).orEmpty().ifBlank { "正在导入漫画…" }
         val paused = intent?.getBooleanExtra(EXTRA_PAUSED, false) ?: false
+        lastText = text
+        lastPaused = paused
+        lastProgress = null
+        lastTotal = null
         ensureChannel()
         instance = this
-        val started = startForegroundCompat(buildNotification(text, paused))
+        val started = startForegroundCompat(currentNotification())
 
         if (!started) {
             // 前台服务起不来（权限被收回、系统限制）时自己退出。
             // 这时导入照旧能跑，只是没有保命——绝不能让保命机制本身把 App 带崩。
+            releaseWakeLock()
             instance = null
             stopSelf()
+        } else {
+            syncWakeLock(paused)
         }
         return START_NOT_STICKY
     }
@@ -139,7 +217,12 @@ class ImportForegroundService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(text: String, paused: Boolean): Notification {
+    private fun buildNotification(
+        text: String,
+        paused: Boolean,
+        progress: Int?,
+        total: Int?
+    ): Notification {
         // 点通知回到书架：导入结果就显示在书架上，不需要单独的结果页
         val open = PendingIntent.getActivity(
             this,
@@ -173,7 +256,7 @@ class ImportForegroundService : Service() {
             )
         }
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("漫画书架")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_download)
@@ -182,6 +265,9 @@ class ImportForegroundService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .build()
+        if (total != null && total > 0) {
+            builder.setProgress(total, (progress ?: 0).coerceIn(0, total), false)
+        }
+        return builder.build()
     }
 }
